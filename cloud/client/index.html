@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="zh">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#f5f7fa" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#161920" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="/favicon.svg">
+  <title>我的AI Agent云助手</title>
+  <script id="__platform_data__" type="application/json">{{{__platform__}}}</script>
+  <script>
+    try {
+      var savedTheme = window.localStorage ? window.localStorage.getItem('agent-bridge-theme') : null;
+      var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+      var isDark = savedTheme === 'dark' || (savedTheme !== 'light' && prefersDark);
+      if (isDark) document.documentElement.classList.add('dark');
+    } catch (e) {}
+    try {
+      var el = document.getElementById('__platform_data__');
+      window.__platform__ = JSON.parse((el && el.textContent) || '{}');
+    } catch (e) {
+      window.__platform__ = {};
+      console.error('Failed to parse __platform__', e);
+    }
+  </script>
+</head>
+
+<body>
+  <div id="root"></div>
+  <script type="module" src="/client/src/index.tsx"></script>
+</body>
+
+</html>

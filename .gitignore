@@ -1,0 +1,36 @@
+# Local instance & deployment state (NEVER commit!)
+.bridge-state/
+.env
+.env.*
+!.env.example
+**/.spark/
+**/.spark_project
+**/.agents/.miaoda-internal-steering.json
+
+# Build artifacts & dependencies
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+build/
+**/build/
+.cache/
+**/.cache/
+logs/
+**/logs/
+
+# Python
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+
+# OS & editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

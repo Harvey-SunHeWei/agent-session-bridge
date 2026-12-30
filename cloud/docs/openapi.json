@@ -1,0 +1,351 @@
+{
+  "paths": {
+    "/openapi/bridge/sync": {
+      "post": {
+        "operationId": "syncBridge",
+        "summary": "本机守护进程上报心跳、多 Agent（agy / Claude / Codex / Cursor）活跃会话列表及增量消息步骤",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["hostId", "hostName", "activeTurns"],
+                "properties": {
+                  "hostId": {
+                    "type": "string",
+                    "description": "本机唯一主机标识",
+                    "example": "dev-laptop-01"
+                  },
+                  "hostName": {
+                    "type": "string",
+                    "description": "本机可读主机名",
+                    "example": "my-dev-host"
+                  },
+                  "activeTurns": {
+                    "type": "integer",
+                    "description": "本机当前正在执行的会话轮次数",
+                    "example": 1
+                  },
+                  "activeCommandIds": {
+                    "type": "array",
+                    "description": "本机守护进程当前仍在执行或收尾中的控制指令 UUID 列表，用于服务端安全识别崩溃遗留的僵尸指令",
+                    "items": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "example": ["9f1e5a04-9530-4f7c-823a-1b42a5943c11"]
+                  },
+                  "meta": {
+                    "type": "object",
+                    "description": "本机守护进程扩展元信息及多 Agent 健康状态",
+                    "example": {
+                      "version": "1.0.0",
+                      "acpReady": true,
+                      "sharedServer": true,
+                      "defaultMode": "accept-edits",
+                      "agents": {
+                        "agy": {
+                          "agentType": "agy",
+                          "displayName": "agy",
+                          "installed": true,
+                          "ready": true,
+                          "transport": "shared-server",
+                          "detail": "ACP shared server ready",
+                          "capabilities": {
+                            "canSendPrompt": true,
+                            "canCancel": true,
+                            "canStreamDraft": true,
+                            "canLiveSyncDesktop": true,
+                            "canInteractPermission": true,
+                            "canInteractMultiSelect": true,
+                            "supportedModes": ["accept-edits", "plan"]
+                          }
+                        },
+                        "claude": {
+                          "agentType": "claude",
+                          "displayName": "Claude",
+                          "installed": true,
+                          "ready": true,
+                          "transport": "cli-jsonl",
+                          "detail": "Claude Code CLI ready",
+                          "capabilities": {
+                            "canSendPrompt": true,
+                            "canCancel": true,
+                            "canStreamDraft": true,
+                            "canLiveSyncDesktop": false,
+                            "canInteractPermission": false,
+                            "canInteractMultiSelect": false,
+                            "supportedModes": ["accept-edits", "plan"]
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "sessions": {
+                    "type": "array",
+                    "description": "需要同步的活跃或近期顶层 AI Agent 会话列表",
+                    "items": {
+                      "type": "object",
+                      "description": "单条会话元数据（深层省略，结构见 example）",
+                      "example": {
+                        "sessionId": "agy:500e8a09-269d-4da8-8f2a-f1561bf1eaf5",
+                        "agentType": "agy",
+                        "capabilities": {
+                          "canSendPrompt": true,
+                          "canCancel": true,
+                          "canStreamDraft": true,
+                          "canLiveSyncDesktop": true,
+                          "canInteractPermission": true,
+                          "canInteractMultiSelect": true,
+                          "supportedModes": ["accept-edits", "plan"]
+                        },
+                        "title": "opt",
+                        "workspace": "/workspace/demo-repo",
+                        "runState": "running",
+                        "isPinned": false,
+                        "stepCount": 427,
+                        "lastSyncedStep": 426,
+                        "lastPreview": "正在运行单测验证...",
+                        "pendingInteraction": null,
+                        "streamingDraft": null,
+                        "sourceUpdatedAt": "2026-12-29T07:32:00.000Z"
+                      }
+                    }
+                  },
+                  "replaceSessions": {
+                    "type": "boolean",
+                    "description": "为 true 时按本轮 sessions 全量快照清理该主机下已移除的过期会话",
+                    "example": true
+                  },
+                  "messages": {
+                    "type": "array",
+                    "description": "增量上报的会话消息步骤列表",
+                    "items": {
+                      "type": "object",
+                      "description": "单条消息步骤（深层省略，结构见 example）",
+                      "example": {
+                        "sessionId": "agy:500e8a09-269d-4da8-8f2a-f1561bf1eaf5",
+                        "stepIndex": 426,
+                        "role": "assistant",
+                        "status": "done",
+                        "origin": "local",
+                        "contentMd": "已修复参数边界检查并通过单元测试。",
+                        "tools": [
+                          {
+                            "name": "run_command",
+                            "summary": "pytest tests/test_opt.py",
+                            "status": "done"
+                          }
+                        ],
+                        "truncated": false,
+                        "sourceCreatedAt": "2026-12-29T07:32:00.000Z"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "同步成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "serverTime", "syncedSessions", "syncedMessages"],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "description": "是否同步成功",
+                      "example": true
+                    },
+                    "serverTime": {
+                      "type": "string",
+                      "format": "date-time",
+                      "description": "服务端当前时间",
+                      "example": "2026-12-29T07:45:00.000Z"
+                    },
+                    "syncedSessions": {
+                      "type": "integer",
+                      "description": "本次写入的会话条数",
+                      "example": 8
+                    },
+                    "syncedMessages": {
+                      "type": "integer",
+                      "description": "本次写入的消息条数",
+                      "example": 12
+                    },
+                    "notifyEnabledSessionIds": {
+                      "type": "array",
+                      "description": "该主机下用户在移动端手动开启 AI 提醒开关的会话标识列表",
+                      "items": {
+                        "type": "string"
+                      },
+                      "example": ["agy:500e8a09-269d-4da8-8f2a-f1561bf1eaf5"]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/openapi/bridge/commands/claim": {
+      "post": {
+        "operationId": "claimCommands",
+        "summary": "本机守护进程原子认领手机端下发的待执行控制指令",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["hostId"],
+                "properties": {
+                  "hostId": {
+                    "type": "string",
+                    "description": "本机唯一主机标识",
+                    "example": "dev-laptop-01"
+                  },
+                  "limit": {
+                    "type": "integer",
+                    "description": "单次最多认领的指令数（1-20）",
+                    "example": 5
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "认领结果",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["commands"],
+                  "properties": {
+                    "commands": {
+                      "type": "array",
+                      "description": "本次成功抢占的指令列表",
+                      "items": {
+                        "type": "object",
+                        "description": "控制指令对象（深层省略，结构见 example）",
+                        "example": {
+                          "id": "9f1e5a04-9530-4f7c-823a-1b42a5943c11",
+                          "hostId": "dev-laptop-01",
+                          "sessionId": "agy:500e8a09-269d-4da8-8f2a-f1561bf1eaf5",
+                          "agentType": "agy",
+                          "cmdType": "send_prompt",
+                          "payload": {
+                            "text": "请总结一下当前的改动与测试结果",
+                            "mode": "accept-edits"
+                          },
+                          "status": "claimed",
+                          "errorMsg": "",
+                          "createdAt": "2026-12-29T07:45:00.000Z",
+                          "claimedAt": "2026-12-29T07:45:01.000Z",
+                          "completedAt": null
+                        }
+                      }
+                    },
+                    "serverTime": {
+                      "type": "string",
+                      "format": "date-time",
+                      "description": "服务端当前时间",
+                      "example": "2026-12-29T07:45:01.000Z"
+                    },
+                    "notifyEnabledSessionIds": {
+                      "type": "array",
+                      "description": "该主机下用户在移动端手动开启 AI 提醒开关的会话标识列表",
+                      "items": {
+                        "type": "string"
+                      },
+                      "example": ["agy:500e8a09-269d-4da8-8f2a-f1561bf1eaf5"]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/openapi/bridge/commands/ack": {
+      "post": {
+        "operationId": "ackCommand",
+        "summary": "本机守护进程回写控制指令的执行状态与错误信息",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["hostId", "commandId", "status"],
+                "properties": {
+                  "hostId": {
+                    "type": "string",
+                    "description": "本机唯一主机标识",
+                    "example": "dev-laptop-01"
+                  },
+                  "commandId": {
+                    "type": "string",
+                    "description": "被回写的指令 UUID",
+                    "example": "9f1e5a04-9530-4f7c-823a-1b42a5943c11"
+                  },
+                  "status": {
+                    "type": "string",
+                    "enum": ["running", "done", "failed"],
+                    "description": "指令更新后的状态",
+                    "example": "done"
+                  },
+                  "errorMsg": {
+                    "type": "string",
+                    "description": "失败时的错误摘要",
+                    "example": ""
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "回写成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "commandId", "status"],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "description": "是否更新成功",
+                      "example": true
+                    },
+                    "commandId": {
+                      "type": "string",
+                      "description": "指令 UUID",
+                      "example": "9f1e5a04-9530-4f7c-823a-1b42a5943c11"
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": ["pending", "claimed", "running", "done", "failed"],
+                      "description": "最新指令状态",
+                      "example": "done"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

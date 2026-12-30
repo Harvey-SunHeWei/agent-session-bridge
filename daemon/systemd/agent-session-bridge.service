@@ -1,0 +1,19 @@
+[Unit]
+Description=Agent Session Bridge Daemon (Multi-Agent <-> Feishu Miaoda)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=__DAEMON_DIR__
+ExecStart=/usr/bin/python3 "__DAEMON_DIR__/main.py"
+Restart=always
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target
