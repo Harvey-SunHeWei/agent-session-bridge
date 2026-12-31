@@ -1798,7 +1798,10 @@ export class BridgeService {
 
     const claimed: BridgeCommandView[] = await this.db.transaction(async (tx) => {
       // 按 hostId 加事务级咨询锁，彻底消除并发 claimCommands 破坏同会话 send_prompt 串行认领的竞态
-      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${dto.hostId}))`);
+      // 注：使用 FROM pg_advisory_xact_lock(...) 返回 int4 而非 void，避免 postgres.js 对空 void 列触发 JSON.parse 异常
+      await tx.execute(
+        sql`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext(${dto.hostId}))`,
+      );
 
       // 同会话仅串行认领 1 条 send_prompt：当前轮执行期间，后续排队的指令保持 pending 供移动端随时编辑/撤回
       const busyPromptRows: Array<{ sessionId: string }> = await tx
