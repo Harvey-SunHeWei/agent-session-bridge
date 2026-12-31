@@ -71,6 +71,7 @@ export const COMMAND_STATUSES = [
   'running',
   'done',
   'failed',
+  'canceled',
 ] as const;
 export type CommandStatus = (typeof COMMAND_STATUSES)[number];
 export const isCommandStatus = (v: string): v is CommandStatus =>
@@ -89,6 +90,31 @@ export const INTERACTION_KINDS = ['permission', 'question'] as const;
 export type InteractionKind = (typeof INTERACTION_KINDS)[number];
 export const isInteractionKind = (v: string): v is InteractionKind =>
   (INTERACTION_KINDS as readonly string[]).includes(v);
+
+export const MEDIA_KINDS = ['image', 'video_frame'] as const;
+export type MediaKind = (typeof MEDIA_KINDS)[number];
+export const isMediaKind = (v: string): v is MediaKind =>
+  (MEDIA_KINDS as readonly string[]).includes(v);
+
+export const ALLOWED_MEDIA_MIME_TYPES = [
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+] as const;
+export type AllowedMediaMimeType = (typeof ALLOWED_MEDIA_MIME_TYPES)[number];
+export const isAllowedMediaMimeType = (v: string): v is AllowedMediaMimeType =>
+  (ALLOWED_MEDIA_MIME_TYPES as readonly string[]).includes(v);
+
+export interface MessageMediaItem {
+  kind: MediaKind;
+  name: string;
+  mimeType: AllowedMediaMimeType;
+  dataUrl: string;
+  width?: number;
+  height?: number;
+  timestampSec?: number;
+  sourceVideo?: string;
+}
 
 export interface ToolCallItem {
   name: string;
@@ -187,6 +213,7 @@ export interface BridgeMessageView {
   origin: MessageOrigin;
   contentMd: string;
   tools: ToolCallItem[];
+  media?: MessageMediaItem[];
   truncated: boolean;
   sourceCreatedAt: string;
 }
@@ -230,6 +257,15 @@ export interface SessionDetailResponse {
 export interface SendPromptRequest {
   text: string;
   mode?: ExecMode;
+}
+
+export interface UpdatePendingCommandRequest {
+  text: string;
+  mode?: ExecMode;
+}
+
+export interface CommandUpdatedResponse {
+  command: BridgeCommandView;
 }
 
 export interface RespondInteractionRequest {
@@ -279,6 +315,7 @@ export interface BridgeMessageSyncItem {
   origin: MessageOrigin;
   contentMd: string;
   tools?: ToolCallItem[];
+  media?: MessageMediaItem[];
   truncated?: boolean;
   sourceCreatedAt: string;
 }

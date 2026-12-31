@@ -7,16 +7,21 @@ import {
   ArrowLeft,
   BellOff,
   BellRing,
+  Check,
   CheckSquare,
+  Clock,
   Code2,
   Eye,
   FolderGit2,
   Loader2,
+  Pencil,
   RefreshCw,
   Send,
   ShieldAlert,
   Square,
+  Trash2,
   WifiOff,
+  X,
 } from 'lucide-react';
 import { AgentBadge } from '@client/src/components/AgentBadge';
 import ThemeToggle from '@client/src/components/ThemeToggle';
@@ -26,10 +31,12 @@ import { Skeleton } from '@client/src/components/ui/skeleton';
 import { Textarea } from '@client/src/components/ui/textarea';
 import {
   useBridgeSession,
+  useCancelPendingCommand,
   useCancelTurn,
   useRefreshSession,
   useRespondInteraction,
   useSendPrompt,
+  useUpdatePendingCommand,
   useUpdateSessionNotify,
 } from '@client/src/hooks/use-bridge';
 import { getApiErrorMessage } from '@client/src/lib/api-error';
@@ -132,14 +139,21 @@ const SessionPage: React.FC<SessionPageProps> = ({ sessionId: sessionIdProp }) =
   const [submittedRequestId, setSubmittedRequestId] = useState<string | null>(null);
   const [questionReplyText, setQuestionReplyText] = useState<string>('');
   const [selectedMultiOptionIds, setSelectedMultiOptionIds] = useState<string[]>([]);
+  const [editingCommandId, setEditingCommandId] = useState<string | null>(null);
+  const [editingText, setEditingText] = useState<string>('');
+  const [editingMode, setEditingMode] = useState<ExecMode>('accept-edits');
+  const [cancelingCommandId, setCancelingCommandId] = useState<string | null>(null);
 
   const listRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef<boolean>(true);
   const autoRefreshKeyRef = useRef<string>('');
   const shownFailedIdsRef = useRef<Set<string>>(new Set<string>());
+  const localEditExitRef = useRef<string | null>(null);
 
   const { data, isLoading, isError, error, refetch } = useBridgeSession(sessionId);
   const sendPromptMutation = useSendPrompt(sessionId);
+  const updatePendingMutation = useUpdatePendingCommand(sessionId);
+  const cancelPendingMutation = useCancelPendingCommand(sessionId);
   const cancelTurnMutation = useCancelTurn(sessionId);
   const refreshSessionMutation = useRefreshSession(sessionId);
   const respondMutation = useRespondInteraction(sessionId);
@@ -229,6 +243,25 @@ const SessionPage: React.FC<SessionPageProps> = ({ sessionId: sessionIdProp }) =
     setQuestionReplyText('');
   }, [activeInteractionId]);
 
+  // 如果正在编辑的排队指令已被本机认领或撤回，自动退出编辑态避免脏提交
+  useEffect(() => {
+    if (!editingCommandId) {
+      return;
+    }
+    const stillPending = pendingCommands.some(
+      (cmd: BridgeCommandView) =>
+        cmd.id === editingCommandId && cmd.status === 'pending',
+    );
+    if (!stillPending) {
+      if (localEditExitRef.current !== editingCommandId) {
+        toast.info('该排队指令已被本机认领或过期，已退出编辑');
+      }
+      localEditExitRef.current = null;
+      setEditingCommandId(null);
+      setEditingText('');
+    }
+  }, [editingCommandId, pendingCommands]);
+
   // 内容增长或新气泡/交互卡出现时自动滚底
   useEffect(() => {
     const el = listRef.current;
@@ -315,6 +348,70 @@ const SessionPage: React.FC<SessionPageProps> = ({ sessionId: sessionIdProp }) =
       e.preventDefault();
       handleSend();
     }
+  };
+
+  const handleStartEditPending = (cmd: BridgeCommandView) => {
+    localEditExitRef.current = null;
+    setEditingCommandId(cmd.id);
+    setEditingText(cmd.payload.text ?? '');
+    const cmdMode = cmd.payload.mode;
+    setEditingMode(
+      cmdMode && supportedModes.includes(cmdMode) ? cmdMode : supportedModes[0],
+    );
+  };
+
+  const handleSaveEditPending = () => {
+    if (!editingCommandId || updatePendingMutation.isPending) {
+      return;
+    }
+    const trimmed = editingText.trim();
+    if (!trimmed) {
+      toast.error('指令内容不能为空');
+      return;
+    }
+    const targetId = editingCommandId;
+    updatePendingMutation.mutate(
+      {
+        commandId: targetId,
+        payload: { text: trimmed, mode: editingMode },
+      },
+      {
+        onSuccess: () => {
+          localEditExitRef.current = targetId;
+          setEditingCommandId(null);
+          setEditingText('');
+          toast.success('已更新排队中的指令');
+        },
+        onError: (err: unknown) => {
+          toast.error(getApiErrorMessage(err, '修改排队指令失败'));
+        },
+      },
+    );
+  };
+
+  const handleWithdrawPending = (commandId: string) => {
+    if (cancelPendingMutation.isPending) {
+      return;
+    }
+    setCancelingCommandId(commandId);
+    cancelPendingMutation.mutate(commandId, {
+      onSuccess: () => {
+        if (editingCommandId === commandId) {
+          localEditExitRef.current = commandId;
+          setEditingCommandId(null);
+          setEditingText('');
+        }
+        toast.success('已撤回排队指令');
+      },
+      onError: (err: unknown) => {
+        toast.error(getApiErrorMessage(err, '撤回排队指令失败'));
+      },
+      onSettled: () => {
+        setCancelingCommandId((prev: string | null) =>
+          prev === commandId ? null : prev,
+        );
+      },
+    });
   };
 
   const handleCancel = () => {
@@ -437,6 +534,9 @@ const SessionPage: React.FC<SessionPageProps> = ({ sessionId: sessionIdProp }) =
       return true;
     },
   );
+  const pendingEditableIds: string[] = visiblePendingPrompts
+    .filter((cmd: BridgeCommandView) => cmd.status === 'pending')
+    .map((cmd: BridgeCommandView) => cmd.id);
 
   const showDraftPromptBubble = Boolean(
     streamingDraft?.promptText &&
@@ -472,7 +572,11 @@ const SessionPage: React.FC<SessionPageProps> = ({ sessionId: sessionIdProp }) =
 
   const hasRemoteManagedWork =
     streamingDraft !== null ||
-    pendingCommands.some((cmd: BridgeCommandView) => cmd.cmdType === 'send_prompt');
+    pendingCommands.some(
+      (cmd: BridgeCommandView) =>
+        cmd.cmdType === 'send_prompt' &&
+        (cmd.status === 'claimed' || cmd.status === 'running'),
+    );
   const showStopButton = isHostOnline && canCancel && hasRemoteManagedWork;
 
   const handleToggleNotify = () => {
@@ -486,7 +590,7 @@ const SessionPage: React.FC<SessionPageProps> = ({ sessionId: sessionIdProp }) =
         onSuccess: () => {
           toast.success(
             next
-              ? '已开启当前会话 AI 提醒（需确认 / 本轮待查看 / 异常时将发飞书卡）'
+              ? '已开启当前会话 AI 提醒（审批 / 待决策立即推送，长耗时与异常自动提醒）'
               : '已关闭当前会话 AI 提醒',
           );
         },
@@ -664,21 +768,144 @@ const SessionPage: React.FC<SessionPageProps> = ({ sessionId: sessionIdProp }) =
 
           {visiblePendingPrompts.length > 0 ? (
             <div className="space-y-2.5">
-              {visiblePendingPrompts.map((cmd: BridgeCommandView) => (
-                <div key={cmd.id} className="flex flex-col items-end">
-                  <div className="max-w-[86%] rounded-[20px] rounded-br-md border border-primary/35 bg-primary/12 px-4 py-2.5 text-sm text-foreground shadow-2xs">
-                    <p className="whitespace-pre-wrap break-words">{cmd.payload.text ?? ''}</p>
+              {visiblePendingPrompts.map((cmd: BridgeCommandView) => {
+                const isPendingEditable = cmd.status === 'pending';
+                const pendingRank = pendingEditableIds.indexOf(cmd.id);
+                const isEditingThis = editingCommandId === cmd.id;
+                const isCancelingThis = cancelingCommandId === cmd.id;
+                const cmdMode = cmd.payload.mode;
+                return (
+                  <div key={cmd.id} className="flex flex-col items-end">
+                    <div className="w-full max-w-[90%] rounded-[20px] rounded-br-md border border-primary/35 bg-primary/10 px-3.5 py-2.5 text-sm text-foreground shadow-2xs">
+                      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <span className="inline-flex items-center gap-1.5 font-medium text-primary">
+                          {isPendingEditable ? (
+                            <Clock className="h-3 w-3 shrink-0" />
+                          ) : (
+                            <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                          )}
+                          <span>
+                            {isPendingEditable
+                              ? pendingEditableIds.length > 1 && pendingRank >= 0
+                                ? `排队第 ${pendingRank + 1} 条 · 待投递`
+                                : '已暂存排队 · 待投递'
+                              : cmd.status === 'claimed'
+                                ? '本机已认领，等待执行...'
+                                : '本机正在执行该指令...'}
+                          </span>
+                          {cmdMode ? (
+                            <span className="rounded-full border border-primary/25 bg-background/70 px-1.5 py-0 text-[10px] text-muted-foreground">
+                              {EXEC_MODE_LABELS[cmdMode] ?? cmdMode}
+                            </span>
+                          ) : null}
+                        </span>
+
+                        {isPendingEditable && !isEditingThis ? (
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => handleStartEditPending(cmd)}
+                              disabled={isCancelingThis}
+                              aria-label="编辑排队指令"
+                              className="inline-flex items-center gap-0.5 rounded-full border border-border/80 bg-background/85 px-2 py-0.5 text-[10px] font-medium text-foreground transition-colors hover:bg-secondary disabled:opacity-50"
+                            >
+                              <Pencil className="h-2.5 w-2.5" />
+                              编辑
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleWithdrawPending(cmd.id)}
+                              disabled={isCancelingThis || cancelPendingMutation.isPending}
+                              aria-label="撤回排队指令"
+                              className="inline-flex items-center gap-0.5 rounded-full border border-destructive/35 bg-destructive/10 px-2 py-0.5 text-[10px] font-medium text-destructive transition-colors hover:bg-destructive/15 disabled:opacity-50"
+                            >
+                              {isCancelingThis ? (
+                                <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                              ) : (
+                                <Trash2 className="h-2.5 w-2.5" />
+                              )}
+                              撤回
+                            </button>
+                          </div>
+                        ) : null}
+                      </div>
+
+                      {isEditingThis ? (
+                        <div className="space-y-2">
+                          <Textarea
+                            aria-label="编辑排队指令内容"
+                            value={editingText}
+                            onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) =>
+                              setEditingText(e.target.value)
+                            }
+                            maxLength={20000}
+                            rows={2}
+                            disabled={updatePendingMutation.isPending}
+                            className="min-h-14 resize-y rounded-xl border-border/80 bg-background text-base [@media(pointer:fine)]:text-sm"
+                          />
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="inline-flex items-center rounded-full border border-border/75 bg-secondary/75 p-0.5">
+                              {supportedModes.map((mode: ExecMode) => {
+                                const active = editingMode === mode;
+                                return (
+                                  <button
+                                    key={mode}
+                                    type="button"
+                                    aria-pressed={active}
+                                    onClick={() => setEditingMode(mode)}
+                                    className={`rounded-full px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                                      active
+                                        ? 'bg-card text-foreground shadow-2xs'
+                                        : 'text-muted-foreground hover:text-foreground'
+                                    }`}
+                                  >
+                                    {EXEC_MODE_LABELS[mode]}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => {
+                                  localEditExitRef.current = editingCommandId;
+                                  setEditingCommandId(null);
+                                  setEditingText('');
+                                }}
+                                disabled={updatePendingMutation.isPending}
+                                className="h-7 rounded-full px-2.5 text-xs"
+                              >
+                                <X className="h-3 w-3" />
+                                取消
+                              </Button>
+                              <Button
+                                size="sm"
+                                onClick={handleSaveEditPending}
+                                disabled={
+                                  !editingText.trim() || updatePendingMutation.isPending
+                                }
+                                className="h-7 rounded-full px-3 text-xs"
+                              >
+                                {updatePendingMutation.isPending ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Check className="h-3 w-3" />
+                                )}
+                                保存
+                              </Button>
+                            </div>
+                          </div>
+                        </div>
+                      ) : (
+                        <p className="whitespace-pre-wrap break-words">
+                          {cmd.payload.text ?? ''}
+                        </p>
+                      )}
+                    </div>
                   </div>
-                  <span className="mt-1.5 inline-flex items-center gap-1.5 px-1 text-[11px] font-medium text-primary">
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                    {cmd.status === 'pending'
-                      ? '已发送，等待本机认领...'
-                      : cmd.status === 'claimed'
-                        ? '本机已接收，排队等待执行...'
-                        : '本机正在执行该指令...'}
-                  </span>
-                </div>
-              ))}
+                );
+              })}
             </div>
           ) : null}
 
@@ -949,7 +1176,7 @@ const SessionPage: React.FC<SessionPageProps> = ({ sessionId: sessionIdProp }) =
                 })}
               </div>
               <span className="mobile-landscape-hide text-[11px] text-muted-foreground">
-                {isRunning ? '执行中，发送后将自动排队' : '直连本机活跃会话'}
+                {isRunning ? '执行中，发送后进入排队托盘（可编辑/撤回）' : '直连本机活跃会话'}
               </span>
             </div>
 

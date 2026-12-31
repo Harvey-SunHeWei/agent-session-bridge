@@ -7,6 +7,7 @@ import {
   IsInt,
   IsISO8601,
   IsNotEmpty,
+  IsNumber,
   IsObject,
   IsOptional,
   IsString,
@@ -19,8 +20,10 @@ import {
 } from 'class-validator';
 import {
   AGENT_TYPES,
+  ALLOWED_MEDIA_MIME_TYPES,
   EXEC_MODES,
   INTERACTION_KINDS,
+  MEDIA_KINDS,
   MESSAGE_ORIGINS,
   MESSAGE_ROLES,
   MESSAGE_STATUSES,
@@ -29,6 +32,7 @@ import {
   type AgentCapabilities,
   type AgentProviderHealth,
   type AgentType,
+  type AllowedMediaMimeType,
   type BridgeAckCommandRequest,
   type BridgeClaimCommandsRequest,
   type BridgeMessageSyncItem,
@@ -36,15 +40,65 @@ import {
   type BridgeSyncRequest,
   type HostMeta,
   type InteractionOption,
+  type MediaKind,
+  type MessageMediaItem,
   type PendingInteraction,
   type RespondInteractionRequest,
   type SendPromptRequest,
   type StreamingDraft,
   type ToolCallItem,
+  type UpdatePendingCommandRequest,
   type UpdateSessionNotifyRequest,
 } from '@shared/api.interface';
 
 const HOST_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const SAFE_IMAGE_DATA_URL_PATTERN =
+  /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+=*$/;
+
+export class MessageMediaItemDto implements MessageMediaItem {
+  @IsString()
+  @IsIn(MEDIA_KINDS)
+  kind!: MediaKind;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(160)
+  name!: string;
+
+  @IsString()
+  @IsIn(ALLOWED_MEDIA_MIME_TYPES)
+  mimeType!: AllowedMediaMimeType;
+
+  @IsString()
+  @MaxLength(260000)
+  @Matches(SAFE_IMAGE_DATA_URL_PATTERN, {
+    message: 'media dataUrl 仅支持 base64 编码的 jpeg/png/webp 图片',
+  })
+  dataUrl!: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(4096)
+  width?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(4096)
+  height?: number;
+
+  @IsOptional()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
+  @Min(0)
+  @Max(86400)
+  timestampSec?: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(160)
+  sourceVideo?: string;
+}
 
 export class ToolCallItemDto implements ToolCallItem {
   @IsString()
@@ -190,6 +244,18 @@ export class SendPromptDto implements SendPromptRequest {
   mode?: 'accept-edits' | 'plan';
 }
 
+export class UpdatePendingCommandDto implements UpdatePendingCommandRequest {
+  @IsString()
+  @IsNotEmpty({ message: '指令内容不能为空' })
+  @MaxLength(20000, { message: '单次消息长度不能超过 20000 字符' })
+  text!: string;
+
+  @IsOptional()
+  @IsString()
+  @IsIn(EXEC_MODES, { message: '执行模式仅支持 accept-edits 或 plan' })
+  mode?: 'accept-edits' | 'plan';
+}
+
 export class RespondInteractionDto implements RespondInteractionRequest {
   @IsString()
   @IsNotEmpty({ message: '缺少交互请求 ID' })
@@ -311,6 +377,13 @@ export class MessageSyncItemDto implements BridgeMessageSyncItem {
   @ValidateNested({ each: true })
   @Type(() => ToolCallItemDto)
   tools?: ToolCallItemDto[];
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(6)
+  @ValidateNested({ each: true })
+  @Type(() => MessageMediaItemDto)
+  media?: MessageMediaItemDto[];
 
   @IsOptional()
   @IsBoolean()

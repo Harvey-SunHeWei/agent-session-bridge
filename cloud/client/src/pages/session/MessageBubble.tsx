@@ -1,16 +1,21 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import dayjs from 'dayjs';
 import { toast } from 'sonner';
 import type { Options } from 'react-markdown';
 import {
   Check,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Copy,
+  Film,
+  Image as ImageIcon,
   Laptop,
   Loader2,
   Smartphone,
   Wrench,
+  X,
 } from 'lucide-react';
 import {
   Collapsible,
@@ -18,13 +23,37 @@ import {
   CollapsibleTrigger,
 } from '@client/src/components/ui/collapsible';
 import { Markdown } from '@client/src/components/ui/markdown';
-import type { BridgeMessageView, ToolCallItem } from '@shared/api.interface';
+import type {
+  BridgeMessageView,
+  MessageMediaItem,
+  ToolCallItem,
+} from '@shared/api.interface';
 
 export interface MessageBubbleProps {
   message: BridgeMessageView;
 }
 
 const SAFE_DISALLOWED_ELEMENTS: string[] = ['img'];
+const SAFE_MEDIA_DATA_URL_RE =
+  /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+=*$/;
+
+function isSafeMediaItem(item: MessageMediaItem): boolean {
+  return (
+    Boolean(item?.dataUrl) &&
+    SAFE_MEDIA_DATA_URL_RE.test(item.dataUrl) &&
+    item.dataUrl.startsWith(`data:${item.mimeType};base64,`)
+  );
+}
+
+function formatMediaTimestamp(sec?: number): string {
+  if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) {
+    return '0:00';
+  }
+  const total = Math.floor(sec);
+  const mins = Math.floor(total / 60);
+  const rem = total % 60;
+  return `${mins}:${rem.toString().padStart(2, '0')}`;
+}
 
 function safeUrlTransform(url: string): string {
   const trimmed = url.trim();
@@ -208,6 +237,233 @@ function getToolDotClass(status?: string): string {
   return 'bg-success';
 }
 
+const MediaPreviewGallery: React.FC<{ items: MessageMediaItem[] }> = ({ items }) => {
+  const safeItems = useMemo(() => items.filter(isSafeMediaItem), [items]);
+  const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+
+  const isLightboxOpen =
+    lightboxIdx !== null && lightboxIdx >= 0 && lightboxIdx < safeItems.length;
+
+  useEffect(() => {
+    if (
+      lightboxIdx !== null &&
+      (lightboxIdx < 0 || lightboxIdx >= safeItems.length)
+    ) {
+      setLightboxIdx(null);
+    }
+  }, [lightboxIdx, safeItems.length]);
+
+  useEffect(() => {
+    if (!isLightboxOpen) {
+      return;
+    }
+    prevFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeBtnRef.current?.focus();
+    return () => {
+      prevFocusRef.current?.focus?.();
+      prevFocusRef.current = null;
+    };
+  }, [isLightboxOpen]);
+
+  useEffect(() => {
+    if (!isLightboxOpen) {
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setLightboxIdx(null);
+      } else if (e.key === 'ArrowLeft' && safeItems.length > 1) {
+        e.preventDefault();
+        setLightboxIdx((prev: number | null) =>
+          prev === null ? null : (prev - 1 + safeItems.length) % safeItems.length,
+        );
+      } else if (e.key === 'ArrowRight' && safeItems.length > 1) {
+        e.preventDefault();
+        setLightboxIdx((prev: number | null) =>
+          prev === null ? null : (prev + 1) % safeItems.length,
+        );
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isLightboxOpen, safeItems.length]);
+
+  if (safeItems.length === 0) {
+    return null;
+  }
+
+  const imageEntries: Array<{ item: MessageMediaItem; globalIdx: number }> = [];
+  const videoGroupOrder: string[] = [];
+  const videoGroups = new Map<
+    string,
+    Array<{ item: MessageMediaItem; globalIdx: number }>
+  >();
+
+  safeItems.forEach((item: MessageMediaItem, globalIdx: number) => {
+    if (item.kind === 'video_frame') {
+      const groupKey = item.sourceVideo || item.name;
+      if (!videoGroups.has(groupKey)) {
+        videoGroups.set(groupKey, []);
+        videoGroupOrder.push(groupKey);
+      }
+      videoGroups.get(groupKey)?.push({ item, globalIdx });
+    } else {
+      imageEntries.push({ item, globalIdx });
+    }
+  });
+
+  const activeItem =
+    isLightboxOpen && lightboxIdx !== null ? safeItems[lightboxIdx] ?? null : null;
+
+  const lightboxNode =
+    activeItem && lightboxIdx !== null && typeof document !== 'undefined'
+      ? createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={activeItem.name}
+            onClick={() => setLightboxIdx(null)}
+            className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/88 pt-[max(1rem,env(safe-area-inset-top))] pr-[max(1rem,env(safe-area-inset-right))] pb-[max(1rem,env(safe-area-inset-bottom))] pl-[max(1rem,env(safe-area-inset-left))] backdrop-blur-xs"
+          >
+            <div
+              onClick={(e: React.MouseEvent) => e.stopPropagation()}
+              className="relative flex h-full max-h-full w-full max-w-3xl flex-col items-center justify-center"
+            >
+              <div className="mb-2 flex w-full shrink-0 items-center justify-between gap-3 text-xs text-white/90">
+                <span className="truncate font-medium">
+                  {activeItem.kind === 'video_frame'
+                    ? `${activeItem.sourceVideo || activeItem.name} · ${formatMediaTimestamp(activeItem.timestampSec)}`
+                    : activeItem.name}
+                  {safeItems.length > 1
+                    ? ` (${lightboxIdx + 1}/${safeItems.length})`
+                    : ''}
+                </span>
+                <button
+                  ref={closeBtnRef}
+                  type="button"
+                  aria-label="关闭预览"
+                  onClick={() => setLightboxIdx(null)}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/15 text-white transition-colors hover:bg-white/25 focus:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="relative flex min-h-0 w-full flex-1 items-center justify-center overflow-hidden">
+                {safeItems.length > 1 ? (
+                  <button
+                    type="button"
+                    aria-label="上一张"
+                    onClick={() =>
+                      setLightboxIdx(
+                        (lightboxIdx - 1 + safeItems.length) % safeItems.length,
+                      )
+                    }
+                    className="absolute left-2 z-10 flex h-9 w-9 items-center justify-center rounded-full bg-black/60 text-white hover:bg-black/80"
+                  >
+                    <ChevronLeft className="h-5 w-5" />
+                  </button>
+                ) : null}
+                <img
+                  src={activeItem.dataUrl}
+                  alt={activeItem.name}
+                  className="max-h-full max-w-full rounded-xl object-contain shadow-2xl"
+                />
+                {safeItems.length > 1 ? (
+                  <button
+                    type="button"
+                    aria-label="下一张"
+                    onClick={() => setLightboxIdx((lightboxIdx + 1) % safeItems.length)}
+                    className="absolute right-2 z-10 flex h-9 w-9 items-center justify-center rounded-full bg-black/60 text-white hover:bg-black/80"
+                  >
+                    <ChevronRight className="h-5 w-5" />
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )
+      : null;
+
+  return (
+    <div className="space-y-2.5 pt-1">
+      {imageEntries.length > 0 ? (
+        <div
+          className={`grid gap-2 ${imageEntries.length === 1 ? 'grid-cols-1' : 'grid-cols-2'}`}
+        >
+          {imageEntries.map(({ item, globalIdx }) => (
+            <button
+              key={`${item.name}-${globalIdx}`}
+              type="button"
+              onClick={() => setLightboxIdx(globalIdx)}
+              aria-label={`预览图片 ${item.name}`}
+              className="group relative overflow-hidden rounded-xl border border-border/75 bg-secondary/40 text-left transition-all hover:border-primary/45 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+            >
+              <img
+                src={item.dataUrl}
+                alt={item.name}
+                loading="lazy"
+                className="max-h-56 w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
+              />
+              <div className="flex items-center gap-1.5 border-t border-border/60 bg-background/85 px-2 py-1 text-[10px] text-muted-foreground">
+                <ImageIcon className="h-3 w-3 shrink-0 text-primary/80" />
+                <span className="truncate">{item.name}</span>
+              </div>
+            </button>
+          ))}
+        </div>
+      ) : null}
+
+      {videoGroupOrder.map((videoName: string) => {
+        const frames = videoGroups.get(videoName) ?? [];
+        return (
+          <div
+            key={videoName}
+            className="overflow-hidden rounded-xl border border-border/75 bg-secondary/35 p-2"
+          >
+            <div className="mb-1.5 flex items-center justify-between gap-2 px-0.5 text-[11px] text-muted-foreground">
+              <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-foreground">
+                <Film className="h-3.5 w-3.5 shrink-0 text-primary" />
+                <span className="truncate">{videoName}</span>
+              </span>
+              <span className="shrink-0 rounded-full bg-background/80 px-1.5 py-0.5 text-[10px]">
+                {frames.length} 关键帧
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+              {frames.map(({ item, globalIdx }) => (
+                <button
+                  key={`${item.name}-${globalIdx}`}
+                  type="button"
+                  onClick={() => setLightboxIdx(globalIdx)}
+                  aria-label={`预览视频关键帧 ${item.name}`}
+                  className="group relative overflow-hidden rounded-lg border border-border/60 bg-black/80 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                >
+                  <img
+                    src={item.dataUrl}
+                    alt={item.name}
+                    loading="lazy"
+                    className="aspect-video w-full object-cover transition-transform duration-200 group-hover:scale-105"
+                  />
+                  <span className="absolute right-1 bottom-1 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[9px] text-white">
+                    {formatMediaTimestamp(item.timestampSec)}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        );
+      })}
+
+      {lightboxNode}
+    </div>
+  );
+};
+
 const MessageBubble: React.FC<MessageBubbleProps> = ({ message }) => {
   const [toolsOpen, setToolsOpen] = useState<boolean>(false);
 
@@ -338,6 +594,10 @@ const MessageBubble: React.FC<MessageBubbleProps> = ({ message }) => {
           </div>
         ) : null}
 
+        {message.media && message.media.length > 0 ? (
+          <MediaPreviewGallery items={message.media} />
+        ) : null}
+
         {message.truncated ? (
           <p className="rounded-lg bg-warning/10 px-2.5 py-1 text-[11px] text-warning">
             输出较长已自动截断，完整内容可回到电脑端查看
@@ -362,4 +622,4 @@ const MessageBubble: React.FC<MessageBubbleProps> = ({ message }) => {
   );
 };
 
-export default MessageBubble;
+export default React.memo(MessageBubble);

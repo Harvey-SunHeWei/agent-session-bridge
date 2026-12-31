@@ -159,6 +159,10 @@ export const bridgeMessages = pgTable("bridge_messages", {
    * @type Array<{ name: string; summary?: string; status?: string; outputPreview?: string }>
    */
   toolsJson: jsonb("tools_json").notNull().default('[]'),
+  /**
+   * @type Array<{ kind: "image" | "video_frame"; name: string; mimeType: "image/jpeg" | "image/png" | "image/webp"; dataUrl: string; width?: number; height?: number; timestampSec?: number; sourceVideo?: string }> | null
+   */
+  mediaJson: jsonb("media_json"),
   truncated: boolean("truncated").notNull().default(false),
   sourceCreatedAt: customTimestamptz("source_created_at", { precision: 3 }).notNull().default(sql`CURRENT_TIMESTAMP`),
   // System field: Creation time (auto-filled, do not modify)

@@ -40,12 +40,22 @@ from core.models import AgentCapabilities, ProviderHealth, TranscriptTailState a
 from providers.agy.provider import AgyProvider
 from providers.base import AgentProvider
 from providers.registry import ProviderRegistry, parse_enabled_agents
+from core.media import (
+    allowed_media_roots_for_session,
+    attach_media_previews,
+    compress_local_image,
+    extract_candidate_media_refs,
+    extract_media_previews,
+    resolve_safe_media_path,
+)
 from core.notifier import (
     SessionAttentionMonitor,
     _escape_lark_md_inline,
     build_notification_card,
     build_session_url,
+    classify_turn_completion,
     compute_feishu_webhook_sign,
+    extract_closing_prose_tail,
     format_duration_zh,
     send_desktop_notification,
     send_feishu_card_via_webhook,
@@ -2649,6 +2659,335 @@ class NotifierTests(unittest.TestCase):
             loaded = load_env_file(envp, strict_permissions=True)
             self.assertEqual(loaded["BRIDGE_NOTIFY_WEBHOOK_URL"], valid_hook)
             self.assertEqual(loaded["BRIDGE_NOTIFY_WEBHOOK_SECRET"], "sec_value_123")
+
+    def test_classify_turn_completion_and_immediate_decision_alert(self) -> None:
+        # Positive decision/confirmation asks
+        self.assertEqual(classify_turn_completion("改动已验证完毕。\n确认现在执行线上发布吗？"), "decision_needed")
+        self.assertEqual(classify_turn_completion("这里有方案 A 和方案 B，你更倾向哪种？"), "decision_needed")
+        self.assertEqual(classify_turn_completion("Please confirm before I push this branch."), "decision_needed")
+        # Negative: boilerplate polite closing or code blocks must NOT false-trigger
+        self.assertEqual(classify_turn_completion("已全部完成，有问题随时找我。"), "turn_ready")
+        self.assertEqual(
+            classify_turn_completion("已完成重构。\n```python\n# 请确认是否继续\nprint('ok')\n```\n测试 80/80 通过。"),
+            "turn_ready",
+        )
+        self.assertEqual(classify_turn_completion("已更新配置并重启服务，随时告诉我是否还有其他调整。"), "turn_ready")
+
+        now_box = [2000.0]
+        sent: list[tuple[str, dict]] = []
+        monitor = SessionAttentionMonitor(
+            host_name="dev-box",
+            app_url=TEST_APP_URL,
+            feishu_open_id=TEST_OPEN_ID,
+            enable_desktop=False,
+            long_turn_threshold_sec=180.0,
+            cooldown_sec=30.0,
+            require_opt_in=True,
+            clock=lambda: now_box[0],
+            feishu_sender=lambda _oid, card, _key: (sent.append((card["header"]["template"], card)) or (True, "om_dec")),
+            async_dispatch=False,
+        )
+        sid = f"agy:{VALID_SID}"
+        monitor.set_allowed_sessions({sid})
+        # Seed idle
+        monitor.observe_sessions([{"sessionId": sid, "title": "测试", "workspace": "/tmp", "runState": "idle", "stepCount": 1, "sourceUpdatedAt": "2026-12-30T10:00:00Z"}])
+        # Running for only 20 seconds (< 180s) then ending with a decision question -> immediate orange decision_needed card!
+        now_box[0] = 2010.0
+        monitor.observe_sessions([{"sessionId": sid, "title": "测试", "workspace": "/tmp", "runState": "running", "stepCount": 2, "sourceUpdatedAt": "2026-12-30T10:00:10Z"}])
+        now_box[0] = 2030.0
+        monitor.observe_sessions(
+            [{"sessionId": sid, "title": "测试", "workspace": "/tmp", "runState": "idle", "stepCount": 3, "lastPreview": "已完成前置检查...", "sourceUpdatedAt": "2026-12-30T10:00:30Z"}],
+            assistant_tails={sid: "已完成前置检查。\n\n确认现在执行上线并重启服务吗？回复「确认」继续。"},
+        )
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][0], "orange")
+        self.assertIn("待你决策", json.dumps(sent[0][1], ensure_ascii=False))
+
+    def test_watchdog_cloud_recovery_and_provider_outage_recovery(self) -> None:
+        now_box = [5000.0]
+        sent: list[dict] = []
+        monitor = SessionAttentionMonitor(
+            host_name="dev-box",
+            app_url=TEST_APP_URL,
+            feishu_open_id=TEST_OPEN_ID,
+            enable_desktop=False,
+            watchdog_threshold_sec=180.0,
+            require_opt_in=True,
+            clock=lambda: now_box[0],
+            feishu_sender=lambda _oid, card, _key: (sent.append(card) or (True, "om_wd")),
+            async_dispatch=False,
+        )
+        # 1) Short cloud drop (60s < 180s) must NOT alert on recovery
+        monitor.observe_cloud_connectivity(False)
+        now_box[0] = 5060.0
+        monitor.observe_cloud_connectivity(True)
+        self.assertEqual(len(sent), 0)
+
+        # 2) Prolonged cloud outage (210s >= 180s) fires ONE green recovery card upon reconnect
+        now_box[0] = 5100.0
+        monitor.observe_cloud_connectivity(False)
+        now_box[0] = 5310.0
+        monitor.observe_cloud_connectivity(True)
+        monitor.observe_cloud_connectivity(True)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[-1]["header"]["template"], "green")
+        self.assertIn("系统看门狗", sent[-1]["header"]["subtitle"]["content"])
+
+        # 3) Provider watchdog: uninstalled cursor (never ready) must NOT alert; previously-ready agy dropping >=180s fires 1 red + 1 green on recovery
+        monitor.observe_provider_health(
+            {
+                "agy": {"displayName": "Antigravity", "installed": True, "ready": True, "detail": "ok"},
+                "cursor": {"displayName": "Cursor", "installed": True, "ready": False, "detail": "missing"},
+            }
+        )
+        now_box[0] = 5600.0
+        monitor.observe_provider_health(
+            {
+                "agy": {"displayName": "Antigravity", "installed": True, "ready": False, "detail": "socket closed"},
+                "cursor": {"displayName": "Cursor", "installed": True, "ready": False, "detail": "missing"},
+            }
+        )
+        self.assertEqual(len(sent), 1)  # down 0s, not yet >= 180s
+        now_box[0] = 5790.0
+        monitor.observe_provider_health(
+            {
+                "agy": {"displayName": "Antigravity", "installed": True, "ready": False, "detail": "socket closed"},
+                "cursor": {"displayName": "Cursor", "installed": True, "ready": False, "detail": "missing"},
+            }
+        )
+        monitor.observe_provider_health(
+            {
+                "agy": {"displayName": "Antigravity", "installed": True, "ready": False, "detail": "socket closed"},
+            }
+        )
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[-1]["header"]["template"], "red")
+        self.assertIn("Antigravity", json.dumps(sent[-1], ensure_ascii=False))
+        self.assertNotIn("Cursor", json.dumps(sent[-1], ensure_ascii=False))
+
+        now_box[0] = 5850.0
+        monitor.observe_provider_health(
+            {"agy": {"displayName": "Antigravity", "installed": True, "ready": True, "detail": "ok"}}
+        )
+        self.assertEqual(len(sent), 3)
+        self.assertEqual(sent[-1]["header"]["template"], "green")
+
+    def test_classifier_code_stripping_suppression_no_fallthrough_and_transport_degradation(self) -> None:
+        # 1) Long trailing code block (>700 chars) must be stripped before tail slicing so closing question is seen
+        md_with_long_code = (
+            "已完成两种实现对比，确认现在选择方案 A 还是方案 B 吗？\n"
+            "```python\n" + ("print('padding_line')\n" * 60) + "```\n"
+        )
+        prose_tail = extract_closing_prose_tail(md_with_long_code)
+        self.assertIn("方案 A", prose_tail)
+        self.assertEqual(classify_turn_completion(prose_tail), "decision_needed")
+
+        # 2) Declarative summary mentioning 方案 A / 方案 B without asking user must stay turn_ready
+        self.assertEqual(
+            classify_turn_completion("新增开关控制是否开启预览，对比方案 A 与方案 B 后采用方案 A，测试全部通过。"),
+            "turn_ready",
+        )
+
+        # 3) Suppressed decision_needed (cooldown) on a >=threshold turn must NOT fall through to turn_ready
+        now_box = [7000.0]
+        sent: list[dict] = []
+        monitor = SessionAttentionMonitor(
+            host_name="dev-box",
+            app_url=TEST_APP_URL,
+            feishu_open_id=TEST_OPEN_ID,
+            enable_desktop=False,
+            long_turn_threshold_sec=10.0,
+            cooldown_sec=30.0,
+            watchdog_threshold_sec=180.0,
+            require_opt_in=True,
+            clock=lambda: now_box[0],
+            feishu_sender=lambda _oid, card, _key: (sent.append(card) or (True, "om_sup")),
+            async_dispatch=False,
+        )
+        sid = f"agy:{VALID_SID}"
+        monitor.set_allowed_sessions({sid})
+        monitor.observe_sessions([{"sessionId": sid, "title": "T", "workspace": "/tmp", "runState": "idle", "stepCount": 1}])
+        now_box[0] = 7010.0
+        monitor.observe_sessions([{"sessionId": sid, "title": "T", "workspace": "/tmp", "runState": "running", "stepCount": 2}])
+        now_box[0] = 7025.0
+        monitor.observe_sessions(
+            [{"sessionId": sid, "title": "T", "workspace": "/tmp", "runState": "idle", "stepCount": 3}],
+            assistant_tails={sid: "确认现在发布上线吗？"},
+        )
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[-1]["header"]["template"], "orange")
+        # Next turn exceeds long_turn_threshold_sec (14s >= 10s) but is still inside 30s decision_needed cooldown
+        now_box[0] = 7026.0
+        monitor.observe_sessions([{"sessionId": sid, "title": "T", "workspace": "/tmp", "runState": "running", "stepCount": 4}])
+        now_box[0] = 7040.0
+        monitor.observe_sessions(
+            [{"sessionId": sid, "title": "T", "workspace": "/tmp", "runState": "idle", "stepCount": 5}],
+            assistant_tails={sid: "确认采用方案 B 吗？"},
+        )
+        self.assertEqual(len(sent), 1, "Suppressed decision_needed must not fall through to turn_ready")
+
+        # 4) Transport degradation (shared-server -> acp) triggers watchdog alert and recovery, with cooldown anti-flap
+        now_box[0] = 8000.0
+        monitor.observe_provider_health(
+            {"agy": {"displayName": "Antigravity", "installed": True, "ready": True, "transport": "shared-server", "detail": "ok"}}
+        )
+        now_box[0] = 8010.0
+        monitor.observe_provider_health(
+            {"agy": {"displayName": "Antigravity", "installed": True, "ready": True, "transport": "acp", "detail": "fallback"}}
+        )
+        now_box[0] = 8200.0
+        monitor.observe_provider_health(
+            {"agy": {"displayName": "Antigravity", "installed": True, "ready": True, "transport": "acp", "detail": "fallback"}}
+        )
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[-1]["header"]["template"], "red")
+        self.assertIn("降级", json.dumps(sent[-1], ensure_ascii=False))
+        # Recovery within 5s is throttled by watchdog cooldown (>=30s), then allowed after 35s? Wait: recovery itself
+        # uses the same watchdog cooldown; verify recovery fires cleanly after cooldown passes
+        now_box[0] = 8240.0
+        monitor.observe_provider_health(
+            {"agy": {"displayName": "Antigravity", "installed": True, "ready": True, "transport": "shared-server", "detail": "ok"}}
+        )
+        self.assertEqual(len(sent), 3)
+        self.assertEqual(sent[-1]["header"]["template"], "green")
+
+
+class MediaPreviewTests(unittest.TestCase):
+    def test_containment_blocks_escape_symlinks_and_secret_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            outside = Path(td) / "outside"
+            ws.mkdir()
+            outside.mkdir()
+            secret_dir = ws / ".ssh"
+            secret_dir.mkdir()
+            (outside / "leak.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+            (secret_dir / "id.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+            (ws / "link_out.png").symlink_to(outside / "leak.png")
+            valid = ws / "ok.png"
+            valid.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+
+            self.assertEqual(resolve_safe_media_path(str(valid), [ws]), valid.resolve())
+            self.assertEqual(resolve_safe_media_path(f"file://{valid}", [ws]), valid.resolve())
+            self.assertIsNone(resolve_safe_media_path(str(outside / "leak.png"), [ws]))
+            self.assertIsNone(resolve_safe_media_path(str(ws / "link_out.png"), [ws]))
+            self.assertIsNone(resolve_safe_media_path(str(secret_dir / "id.png"), [ws]))
+            self.assertIsNone(resolve_safe_media_path(f"{ws}/../outside/leak.png", [ws]))
+            self.assertIsNone(resolve_safe_media_path(f"{ws}/evil.svg", [ws]))
+
+    def test_image_compression_and_markdown_extraction_and_ffmpeg_video_keyframes(self) -> None:
+        import shutil
+        import subprocess
+        from PIL import Image  # type: ignore[import-not-found]
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            ws.mkdir()
+            img_path = ws / "plot.png"
+            Image.new("RGBA", (1800, 900), (30, 120, 220, 255)).save(img_path, format="PNG")
+
+            compressed = compress_local_image(img_path)
+            self.assertIsNotNone(compressed)
+            assert compressed is not None
+            self.assertEqual(compressed["kind"], "image")
+            self.assertEqual(compressed["mimeType"], "image/jpeg")
+            self.assertTrue(compressed["dataUrl"].startswith("data:image/jpeg;base64,"))
+            self.assertLessEqual(compressed["width"], 1280)
+
+            md = f"验收图表见 [plot.png](file://{img_path}) 与不存在的 /etc/passwd.png"
+            refs = extract_candidate_media_refs(md)
+            self.assertTrue(any("plot.png" in r for r in refs))
+
+            msgs = [
+                {
+                    "sessionId": f"agy:{VALID_SID}",
+                    "stepIndex": 1,
+                    "role": "assistant",
+                    "status": "done",
+                    "origin": "local",
+                    "contentMd": md,
+                    "tools": [],
+                    "truncated": False,
+                    "sourceCreatedAt": "2026-12-30T10:00:00Z",
+                }
+            ]
+            attach_media_previews(msgs, f"agy:{VALID_SID}", local_workspace=str(ws))
+            self.assertEqual(len(msgs[0].get("media") or []), 1)
+
+            # Real ffmpeg 4-keyframe video preview smoke if ffmpeg is available
+            ffmpeg = shutil.which("ffmpeg")
+            if ffmpeg:
+                vid_path = ws / "demo.mp4"
+                res = subprocess.run(
+                    [
+                        ffmpeg,
+                        "-y",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "testsrc=duration=3:size=320x180:rate=10",
+                        "-c:v",
+                        "libx264",
+                        "-pix_fmt",
+                        "yuv420p",
+                        str(vid_path),
+                    ],
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                )
+                if res.returncode == 0 and vid_path.exists():
+                    previews = extract_media_previews(f"推理视频：{vid_path}", [ws])
+                    self.assertEqual(len(previews), 4)
+                    self.assertTrue(all(p["kind"] == "video_frame" for p in previews))
+                    self.assertTrue(all(p["sourceVideo"] == "demo.mp4" for p in previews))
+                    self.assertTrue(
+                        all(p["dataUrl"].startswith("data:image/jpeg;base64,") for p in previews)
+                    )
+
+    def test_media_security_magic_bytes_bomb_null_byte_symlink_and_overbroad_roots(self) -> None:
+        import struct
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            ws.mkdir()
+
+            # 1) Disguised HLS playlist named .mp4 must be rejected by magic-byte check BEFORE ffprobe/ffmpeg runs
+            fake_hls = ws / "evil.mp4"
+            fake_hls.write_text("#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:1.0,\nhttp://169.254.169.254/latest\n", encoding="utf-8")
+            with mock.patch("core.media.subprocess.run") as run_mock:
+                self.assertEqual(extract_media_previews(f"video: {fake_hls}", [ws]), [])
+                run_mock.assert_not_called()
+
+            # 2) Disguised SVG named .png must be rejected without calling ffmpeg or returning raw SVG
+            fake_svg = ws / "evil.png"
+            fake_svg.write_text('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', encoding="utf-8")
+            with mock.patch("core.media.subprocess.run") as run_mock:
+                self.assertIsNone(compress_local_image(fake_svg))
+                run_mock.assert_not_called()
+
+            # 3) Decompression bomb PNG header (20000x20000 = 400MP > 25MP limit) rejected hard without raw/ffmpeg fallback
+            bomb_png = ws / "bomb.png"
+            ihdr = struct.pack(">IIBBBBB", 20000, 20000, 8, 2, 0, 0, 0)
+            bomb_png.write_bytes(b"\x89PNG\r\n\x1a\n" + struct.pack(">I", len(ihdr)) + b"IHDR" + ihdr + b"\x00\x00\x00\x00")
+            with mock.patch("core.media.subprocess.run") as run_mock:
+                self.assertIsNone(compress_local_image(bomb_png))
+                run_mock.assert_not_called()
+
+            # 4) %00 null byte in file:// URL returns None cleanly (no ValueError)
+            self.assertIsNone(resolve_safe_media_path(f"file://{ws}/a%00.png", [ws]))
+
+            # 5) Symlink changing target extension to non-media (.txt) is rejected post-realpath
+            txt_file = ws / "secret.txt"
+            txt_file.write_text("not a video", encoding="utf-8")
+            link_mp4 = ws / "disguised.mp4"
+            link_mp4.symlink_to(txt_file)
+            self.assertIsNone(resolve_safe_media_path(str(link_mp4), [ws]))
+
+            # 6) Overbroad roots (/, $HOME, /tmp) are never added to allowed_media_roots_for_session
+            for overbroad in ("/", str(Path.home()), "/tmp"):
+                roots = allowed_media_roots_for_session(f"codex:{VALID_SID}", local_workspace=overbroad)
+                self.assertNotIn(Path(overbroad).resolve(), roots)
 
 
 if __name__ == "__main__":

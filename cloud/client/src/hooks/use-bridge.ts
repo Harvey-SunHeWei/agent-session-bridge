@@ -5,9 +5,11 @@ import type {
   BridgeOverviewResponse,
   BridgeSessionView,
   CommandEnqueuedResponse,
+  CommandUpdatedResponse,
   RespondInteractionRequest,
   SendPromptRequest,
   SessionDetailResponse,
+  UpdatePendingCommandRequest,
   UpdateSessionNotifyResponse,
 } from '@shared/api.interface';
 
@@ -91,6 +93,59 @@ export function useSendPrompt(sessionId: string) {
     mutationFn: (payload: SendPromptRequest) => bridgeApi.sendPrompt(sessionId, payload),
     retry: false,
     onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: BRIDGE_QUERY_KEYS.session(sessionId) });
+      void queryClient.invalidateQueries({ queryKey: BRIDGE_QUERY_KEYS.overview });
+    },
+  });
+}
+
+export function useUpdatePendingCommand(sessionId: string) {
+  const queryClient = useQueryClient();
+  return useMutation<
+    CommandUpdatedResponse,
+    unknown,
+    { commandId: string; payload: UpdatePendingCommandRequest }
+  >({
+    mutationFn: ({ commandId, payload }) =>
+      bridgeApi.updatePendingCommand(sessionId, commandId, payload),
+    retry: false,
+    onSuccess: (res, { commandId }) => {
+      queryClient.setQueryData<SessionDetailResponse>(
+        BRIDGE_QUERY_KEYS.session(sessionId),
+        (old) =>
+          old
+            ? {
+                ...old,
+                pendingCommands: old.pendingCommands.map((cmd) =>
+                  cmd.id === commandId ? res.command : cmd,
+                ),
+              }
+            : old,
+      );
+      void queryClient.invalidateQueries({ queryKey: BRIDGE_QUERY_KEYS.session(sessionId) });
+    },
+  });
+}
+
+export function useCancelPendingCommand(sessionId: string) {
+  const queryClient = useQueryClient();
+  return useMutation<CommandUpdatedResponse, unknown, string>({
+    mutationFn: (commandId: string) =>
+      bridgeApi.cancelPendingCommand(sessionId, commandId),
+    retry: false,
+    onSuccess: (_res, commandId) => {
+      queryClient.setQueryData<SessionDetailResponse>(
+        BRIDGE_QUERY_KEYS.session(sessionId),
+        (old) =>
+          old
+            ? {
+                ...old,
+                pendingCommands: old.pendingCommands.filter(
+                  (cmd) => cmd.id !== commandId,
+                ),
+              }
+            : old,
+      );
       void queryClient.invalidateQueries({ queryKey: BRIDGE_QUERY_KEYS.session(sessionId) });
       void queryClient.invalidateQueries({ queryKey: BRIDGE_QUERY_KEYS.overview });
     },

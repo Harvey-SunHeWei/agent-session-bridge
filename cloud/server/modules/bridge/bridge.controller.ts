@@ -2,8 +2,10 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   Get,
   Param,
+  Patch,
   Post,
   UseGuards,
   UsePipes,
@@ -15,12 +17,14 @@ import {
   isValidSessionId,
   type BridgeOverviewResponse,
   type CommandEnqueuedResponse,
+  type CommandUpdatedResponse,
   type SessionDetailResponse,
   type UpdateSessionNotifyResponse,
 } from '@shared/api.interface';
 import {
   RespondInteractionDto,
   SendPromptDto,
+  UpdatePendingCommandDto,
   UpdateSessionNotifyDto,
 } from './bridge.dto';
 import { BridgeOwnerGuard } from './bridge.guards';
@@ -46,7 +50,24 @@ class ParseSessionIdPipe implements PipeTransform<string, string> {
   }
 }
 
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+class ParseUuidPipe implements PipeTransform<string, string> {
+  transform(value: string): string {
+    if (typeof value !== 'string') {
+      throw new BadRequestException('commandId 格式不合法');
+    }
+    const trimmed = value.trim();
+    if (!UUID_PATTERN.test(trimmed)) {
+      throw new BadRequestException('commandId 必须是合法 UUID');
+    }
+    return trimmed;
+  }
+}
+
 const SESSION_ID_PIPE = new ParseSessionIdPipe();
+const UUID_PIPE = new ParseUuidPipe();
 
 @Controller('api/bridge')
 @NeedLogin()
@@ -103,5 +124,22 @@ export class BridgeController {
     @Body() dto: UpdateSessionNotifyDto,
   ): Promise<UpdateSessionNotifyResponse> {
     return this.bridgeService.updateSessionNotify(sessionId, dto.notifyEnabled);
+  }
+
+  @Patch('sessions/:sessionId/commands/:commandId')
+  async updatePendingCommand(
+    @Param('sessionId', SESSION_ID_PIPE) sessionId: string,
+    @Param('commandId', UUID_PIPE) commandId: string,
+    @Body() dto: UpdatePendingCommandDto,
+  ): Promise<CommandUpdatedResponse> {
+    return this.bridgeService.updatePendingCommand(sessionId, commandId, dto);
+  }
+
+  @Delete('sessions/:sessionId/commands/:commandId')
+  async cancelPendingCommand(
+    @Param('sessionId', SESSION_ID_PIPE) sessionId: string,
+    @Param('commandId', UUID_PIPE) commandId: string,
+  ): Promise<CommandUpdatedResponse> {
+    return this.bridgeService.cancelPendingCommand(sessionId, commandId);
   }
 }

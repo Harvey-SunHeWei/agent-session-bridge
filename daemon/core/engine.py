@@ -17,11 +17,12 @@ from pathlib import Path
 from typing import Any
 
 from core.client import BridgeApiError, MiaodaBridgeClient
+from core.media import attach_media_previews
 from core.models import (
     TranscriptTailState,
     validate_session_key,
 )
-from core.notifier import SessionAttentionMonitor
+from core.notifier import SessionAttentionMonitor, extract_closing_prose_tail
 from core.redactor import MAX_CONTENT_CHARS, redact_text
 from providers.agy.provider import AgyProvider
 from providers.claude.provider import ClaudeProvider
@@ -53,6 +54,8 @@ ALLOWED_ENV_KEYS = frozenset(
         "BRIDGE_NOTIFY_WEBHOOK_SECRET",
         "BRIDGE_NOTIFY_LONG_TURN_SEC",
         "BRIDGE_NOTIFY_COOLDOWN_SEC",
+        "BRIDGE_WATCHDOG_SEC",
+        "BRIDGE_MEDIA_PREVIEW",
         "BRIDGE_NOTIFY_DESKTOP",
         "BRIDGE_ENABLED_AGENTS",
         "BRIDGE_AGY_BIN",
@@ -133,12 +136,14 @@ class SessionBridgeDaemon:
         registry: ProviderRegistry | None = None,
         enabled_agents_raw: str | None = None,
         agent_bins: dict[str, str] | None = None,
+        enable_media_preview: bool = True,
     ) -> None:
         self.client = client
         self.host_id = host_id[:128]
         self.host_name = host_name[:128]
         self.session_limit = max(1, min(int(session_limit), 50))
         self.notifier = notifier
+        self.enable_media_preview = bool(enable_media_preview)
 
         self._stop_event = threading.Event()
         self._state_lock = threading.Lock()
@@ -152,6 +157,9 @@ class SessionBridgeDaemon:
         self._queued_prompts: dict[str, set[str]] = {}
         self._active_command_ids: set[str] = set()
         self._cancelled_command_ids: set[str] = set()
+        self._last_assistant_tails: dict[str, str] = {}
+        self._prev_run_states: dict[str, str] = {}
+        self._session_workspaces: dict[str, str] = {}
         self._last_activity_ts = time.monotonic()
         self._last_snapshot_digest = ""
         self._last_full_sessions_sync_ts = float("-inf")
@@ -421,6 +429,7 @@ class SessionBridgeDaemon:
                     self._pending_interactions.pop(sk, None)
                     self._streaming_drafts.pop(sk, None)
                     self._mobile_prompt_digests.pop(sk, None)
+                    self._last_assistant_tails.pop(sk, None)
                     if sk not in self._queued_prompts:
                         self._session_locks.pop(sk, None)
                         self._tail_locks.pop(sk, None)
@@ -452,6 +461,7 @@ class SessionBridgeDaemon:
                 return
 
             self._tag_mobile_origin(session_key, msgs)
+            self._prepare_messages_for_sync(session_key, msgs, attach_media=False)
             try:
                 active_turns = max(1, self.registry.active_count())
                 if msgs:
@@ -521,8 +531,14 @@ class SessionBridgeDaemon:
 
         session_patches: list[dict[str, Any]] = []
         running_local = 0
+        seen_session_keys: set[str] = set()
         for raw_s in raw_sessions:
             sk = raw_s["sessionId"]
+            seen_session_keys.add(sk)
+            local_ws = str(raw_s.get("_localWorkspace") or "")
+            if local_ws:
+                with self._state_lock:
+                    self._session_workspaces[sk] = local_ws
             patch = self._build_session_patch(sk, raw_summary=raw_s)
             if not patch:
                 continue
@@ -536,7 +552,6 @@ class SessionBridgeDaemon:
                 and not self.registry.is_running(sk)
                 and not self.registry.is_observing_waiting(sk)
             ):
-                local_ws = str(raw_s.get("_localWorkspace") or "")
                 if local_ws and Path(local_ws).is_dir():
                     self.registry.ensure_waiting_observer(sk, local_ws)
             session_patches.append(patch)
@@ -587,7 +602,51 @@ class SessionBridgeDaemon:
 
         self._refresh_notifier_allowlist()
         if self.notifier is not None:
-            self.notifier.observe_sessions(session_patches)
+            # Evaluate running/waiting -> idle edges AFTER sync & allowlist refresh so sync exceptions
+            # never drop an edge and freshly enabled toggles never miss closing decision tails.
+            assistant_tails: dict[str, str] = {}
+            for patch in session_patches:
+                sk = str(patch.get("sessionId") or "")
+                cur_rs = str(patch.get("runState") or "idle")
+                prev_rs = self._prev_run_states.get(sk)
+                if (
+                    sk
+                    and prev_rs in ("running", "waiting")
+                    and cur_rs == "idle"
+                    and self.notifier.is_session_allowed(sk)
+                ):
+                    try:
+                        recent_msgs, _, _ = self.registry.read_recent_messages(sk, limit=2)
+                        for m in reversed(recent_msgs):
+                            if m.get("role") == "assistant" and str(m.get("contentMd") or "").strip():
+                                tail = extract_closing_prose_tail(str(m["contentMd"]))
+                                if tail:
+                                    assistant_tails[sk] = tail
+                                    with self._state_lock:
+                                        self._last_assistant_tails[sk] = tail
+                                break
+                    except Exception:
+                        with self._state_lock:
+                            cached_tail = self._last_assistant_tails.get(sk)
+                        if cached_tail:
+                            assistant_tails[sk] = cached_tail
+            self.notifier.observe_sessions(session_patches, assistant_tails=assistant_tails)
+            self.notifier.observe_provider_health(agents_health)
+
+        # Commit _prev_run_states only after sync + observe_sessions succeeded, and prune strictly by unseen keys
+        for patch in session_patches:
+            sk = str(patch.get("sessionId") or "")
+            if sk:
+                self._prev_run_states[sk] = str(patch.get("runState") or "idle")
+        if len(self._prev_run_states) > 100:
+            for old_sk in list(self._prev_run_states.keys()):
+                if old_sk not in seen_session_keys:
+                    self._prev_run_states.pop(old_sk, None)
+        with self._state_lock:
+            if len(self._session_workspaces) > 100:
+                for old_sk in list(self._session_workspaces.keys()):
+                    if old_sk not in seen_session_keys and old_sk not in self._watched_until:
+                        self._session_workspaces.pop(old_sk, None)
 
         active_watches = self._prune_stale_session_state(now)
         for sk in active_watches:
@@ -618,6 +677,7 @@ class SessionBridgeDaemon:
                     continue
 
                 self._tag_mobile_origin(sk, msgs)
+                self._prepare_messages_for_sync(sk, msgs, media_budget_sec=3.0)
                 try:
                     if msgs:
                         self.client.sync_messages_batched(
@@ -667,6 +727,9 @@ class SessionBridgeDaemon:
             with tail_lock:
                 msgs, new_state, max_raw_step = self.registry.read_recent_messages(sk, limit=limit)
                 self._tag_mobile_origin(sk, msgs)
+                self._prepare_messages_for_sync(
+                    sk, msgs, local_workspace=str(summary.get("_localWorkspace") or "")
+                )
                 if msgs:
                     self.client.sync_messages_batched(
                         host_id=self.host_id,
@@ -693,6 +756,39 @@ class SessionBridgeDaemon:
         except Exception as exc:
             logger.exception("load_recent failed for %s", raw_sid)
             self._safe_ack_command(cmd_id, "failed", str(exc))
+
+    def _prepare_messages_for_sync(
+        self,
+        session_key: str,
+        msgs: list[dict[str, Any]],
+        local_workspace: str = "",
+        attach_media: bool = True,
+        media_budget_sec: float = 5.0,
+    ) -> None:
+        if not msgs:
+            return
+        for msg in reversed(msgs):
+            if msg.get("role") == "assistant" and str(msg.get("contentMd") or "").strip():
+                tail = extract_closing_prose_tail(str(msg["contentMd"]))
+                if tail:
+                    with self._state_lock:
+                        self._last_assistant_tails[session_key] = tail
+                break
+        if not attach_media or not self.enable_media_preview:
+            return
+        ws = local_workspace
+        if not ws:
+            with self._state_lock:
+                ws = self._session_workspaces.get(session_key, "")
+        try:
+            attach_media_previews(
+                msgs,
+                session_key,
+                local_workspace=ws,
+                total_budget_sec=media_budget_sec,
+            )
+        except Exception as exc:
+            logger.debug("Media preview extraction skipped for %s: %s", session_key, exc)
 
     def _is_cmd_cancelled(self, cmd_id: str) -> bool:
         with self._state_lock:
@@ -811,6 +907,9 @@ class SessionBridgeDaemon:
                             sk, limit=35
                         )
                         self._tag_mobile_origin(sk, msgs)
+                        self._prepare_messages_for_sync(
+                            sk, msgs, local_workspace=local_workspace
+                        )
                         if msgs:
                             self.client.sync_messages_batched(
                                 host_id=self.host_id,
@@ -967,10 +1066,13 @@ class SessionBridgeDaemon:
                 sync_interval = 2.5 if is_busy else 10.0
                 poll_interval = 1.2 if is_busy else 3.5
 
-                sync_ok = True
+                sync_attempted = False
+                sync_ok = False
                 if now - last_sync_ts >= sync_interval:
+                    sync_attempted = True
                     try:
                         active_turns = self._sync_once()
+                        sync_ok = True
                         last_sync_ts = time.monotonic()
                         if active_turns > 0:
                             with self._state_lock:
@@ -992,11 +1094,17 @@ class SessionBridgeDaemon:
                     claim_ok = False
                     logger.warning("Bridge claim error: %s", exc)
 
-                if sync_ok or claim_ok:
+                # Compute connectivity strictly from actually-executed probes (never default skipped sync to True)
+                cloud_ok = (sync_ok and claim_ok) if sync_attempted else claim_ok
+                any_ok = (sync_attempted and sync_ok) or claim_ok
+                if self.notifier is not None:
+                    self.notifier.observe_cloud_connectivity(cloud_ok)
+
+                if any_ok:
                     backoff = 1.0
                     self._stop_event.wait(poll_interval)
                 else:
-                    logger.warning("Both sync and claim failed; backing off %.1fs", backoff)
+                    logger.warning("Bridge connectivity failed; backing off %.1fs", backoff)
                     self._stop_event.wait(backoff)
                     backoff = min(backoff * 2.0, 20.0)
         finally:
@@ -1068,9 +1176,14 @@ def main() -> int:
     notify_webhook_secret = get_cfg("BRIDGE_NOTIFY_WEBHOOK_SECRET")
     app_url = get_cfg("BRIDGE_APP_URL") or api_base
     long_turn_sec = _parse_float_cfg(get_cfg("BRIDGE_NOTIFY_LONG_TURN_SEC"), 180.0, 0.0, 86400.0)
+    watchdog_sec = _parse_float_cfg(get_cfg("BRIDGE_WATCHDOG_SEC"), 180.0, 0.0, 86400.0)
+    if 0.0 < watchdog_sec < 30.0:
+        watchdog_sec = 30.0
     cooldown_sec = _parse_float_cfg(get_cfg("BRIDGE_NOTIFY_COOLDOWN_SEC"), 30.0, 1.0, 3600.0)
     desktop_raw = get_cfg("BRIDGE_NOTIFY_DESKTOP", "true").lower()
     enable_desktop = desktop_raw not in ("0", "false", "no", "off")
+    media_raw = get_cfg("BRIDGE_MEDIA_PREVIEW", "true").lower()
+    enable_media_preview = media_raw not in ("0", "false", "no", "off")
 
     enabled_agents = get_cfg("BRIDGE_ENABLED_AGENTS", "auto")
     agent_bins = {
@@ -1099,15 +1212,17 @@ def main() -> int:
         feishu_webhook_secret=notify_webhook_secret,
         enable_desktop=enable_desktop,
         long_turn_threshold_sec=long_turn_sec,
+        watchdog_threshold_sec=watchdog_sec,
         cooldown_sec=cooldown_sec,
         require_opt_in=True,
     )
     if notifier.enabled:
         logger.info(
-            "Attention notifier enabled (feishu_channel=%s, opt_in=per-session, desktop=%s, long_turn_sec=%.0f, cooldown_sec=%.0f)",
+            "Attention notifier enabled (feishu_channel=%s, opt_in=per-session, desktop=%s, long_turn_sec=%.0f, watchdog_sec=%.0f, cooldown_sec=%.0f)",
             notifier.feishu_channel,
             notifier.enable_desktop,
             notifier.long_turn_threshold_sec,
+            notifier.watchdog_threshold_sec,
             notifier.cooldown_sec,
         )
 
@@ -1119,6 +1234,7 @@ def main() -> int:
         notifier=notifier,
         enabled_agents_raw=enabled_agents,
         agent_bins=agent_bins,
+        enable_media_preview=enable_media_preview,
     )
 
     def _on_signal(_signum: int, _frame: Any) -> None:

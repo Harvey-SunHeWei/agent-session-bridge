@@ -47,7 +47,7 @@
                       "agents": {
                         "agy": {
                           "agentType": "agy",
-                          "displayName": "agy",
+                          "displayName": "Antigravity",
                           "installed": true,
                           "ready": true,
                           "transport": "shared-server",
@@ -136,6 +136,14 @@
                             "name": "run_command",
                             "summary": "pytest tests/test_opt.py",
                             "status": "done"
+                          }
+                        ],
+                        "media": [
+                          {
+                            "kind": "image",
+                            "name": "eval_curve.png",
+                            "mimeType": "image/jpeg",
+                            "dataUrl": "data:image/jpeg;base64,..."
                           }
                         ],
                         "truncated": false,

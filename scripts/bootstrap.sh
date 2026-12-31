@@ -171,10 +171,10 @@ else
   lark-cli apps +feature-enable --feature database --app-id "${APP_ID}" --as user >/dev/null || true
   for sql_file in "${REPO_ROOT}/cloud/migrations/"*.sql; do
     echo "      Applying $(basename "${sql_file}") to dev..."
-    lark-cli apps +db-execute --app-id "${APP_ID}" --environment dev --sql "$(cat "${sql_file}")" --as user >/dev/null
+    lark-cli apps +db-execute --app-id "${APP_ID}" --environment dev --sql - --yes --as user < "${sql_file}" >/dev/null
   done
   echo "      Migrating database schema dev -> online (fail-closed)..."
-  lark-cli apps +db-env-migrate --app-id "${APP_ID}" --source dev --target online --yes --as user >/dev/null
+  lark-cli apps +db-env-migrate --app-id "${APP_ID}" --yes --as user >/dev/null
 fi
 
 echo "[4/6] Configuring BRIDGE_ALLOWED_HOST_ID & minimal-scope OpenAPI key..."

@@ -52,6 +52,10 @@ BRIDGE_NOTIFY_AS=bot
 BRIDGE_NOTIFY_LONG_TURN_SEC=180
 # 可选：同类提醒防抖冷却秒数（默认 30）
 BRIDGE_NOTIFY_COOLDOWN_SEC=30
+# 可选：断网恢复与底层 Agent 服务持续异常看门狗告警阈值秒数（默认 180；设为 0 关闭）
+BRIDGE_WATCHDOG_SEC=180
+# 可选：是否自动提取回复中引用的本地图片压缩预览与视频 4 关键帧（true/false，默认 true）
+BRIDGE_MEDIA_PREVIEW=true
 # 可选：本机桌面 notify-send 弹窗提醒（true/false，默认 true）
 BRIDGE_NOTIFY_DESKTOP=true
 EOF

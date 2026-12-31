@@ -11,7 +11,7 @@ import {
   DRIZZLE_DATABASE,
   type PostgresJsDatabase,
 } from '@lark-apaas/fullstack-nestjs-core';
-import { and, asc, desc, eq, gte, inArray, lte, notInArray, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, lte, ne, notInArray, or, sql } from 'drizzle-orm';
 import {
   bridgeCommands,
   bridgeHosts,
@@ -22,10 +22,12 @@ import {
   AGENT_TYPE_LABELS,
   extractAgentTypeFromSessionId,
   isAgentType,
+  isAllowedMediaMimeType,
   isCommandStatus,
   isCommandType,
   isExecMode,
   isInteractionKind,
+  isMediaKind,
   isMessageOrigin,
   isMessageRole,
   isMessageStatus,
@@ -51,30 +53,76 @@ import {
   type CommandPayload,
   type CommandStatus,
   type CommandType,
+  type CommandUpdatedResponse,
   type ExecMode,
   type HostMeta,
   type InteractionOption,
+  type MessageMediaItem,
   type PendingInteraction,
   type RespondInteractionRequest,
   type SendPromptRequest,
   type SessionDetailResponse,
   type StreamingDraft,
   type ToolCallItem,
+  type UpdatePendingCommandRequest,
   type UpdateSessionNotifyResponse,
 } from '@shared/api.interface';
 
-const HOST_ONLINE_THRESHOLD_MS = 35_000;
+const HOST_ONLINE_THRESHOLD_MS = 75_000;
 const ACTIVE_COMMAND_STATUSES: CommandStatus[] = ['pending', 'claimed', 'running'];
 const CLAIMED_OR_RUNNING_STATUSES: CommandStatus[] = ['claimed', 'running'];
 const DEFAULT_RECENT_MESSAGES_LIMIT = 35;
 const MAX_DISPLAY_SESSIONS = 50;
 const MAX_ACTIVE_PROMPTS_PER_SESSION = 5;
-const PENDING_COMMAND_TTL_MS = 60_000;
+const PENDING_COMMAND_TTL_MS = 90_000;
 const SHORT_COMMAND_TTL_MS = 60_000;
 const PROMPT_CLAIMED_TTL_MS = 300_000;
 const PROMPT_RUNNING_TTL_MS = 2_100_000;
+const QUEUED_BEHIND_ACTIVE_TTL_MS = PROMPT_RUNNING_TTL_MS;
 const ORPHAN_RUNNING_RECONCILE_GRACE_MS = 20_000;
 const RECENT_FAILED_WINDOW_MS = 90_000;
+const MAX_MEDIA_ITEMS_PER_MESSAGE = 6;
+const MAX_MEDIA_DATA_URL_CHARS = 260_000;
+const MAX_MEDIA_TOTAL_CHARS_PER_MESSAGE = 460_000;
+const MAX_RESPONSE_MEDIA_MESSAGES = 6;
+const MAX_RESPONSE_MEDIA_TOTAL_CHARS = 750_000;
+const SAFE_IMAGE_DATA_URL_RE =
+  /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+=*$/;
+
+function matchesImageMagicBytes(
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp',
+  base64Payload: string,
+): boolean {
+  try {
+    const head = Buffer.from(base64Payload.slice(0, 24), 'base64');
+    if (mimeType === 'image/jpeg') {
+      return head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff;
+    }
+    if (mimeType === 'image/png') {
+      return (
+        head.length >= 8 &&
+        head[0] === 0x89 &&
+        head[1] === 0x50 &&
+        head[2] === 0x4e &&
+        head[3] === 0x47 &&
+        head[4] === 0x0d &&
+        head[5] === 0x0a &&
+        head[6] === 0x1a &&
+        head[7] === 0x0a
+      );
+    }
+    if (mimeType === 'image/webp') {
+      return (
+        head.length >= 12 &&
+        head.subarray(0, 4).toString('ascii') === 'RIFF' &&
+        head.subarray(8, 12).toString('ascii') === 'WEBP'
+      );
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 type HostRow = typeof bridgeHosts.$inferSelect;
 type SessionRow = typeof bridgeSessions.$inferSelect;
@@ -91,6 +139,70 @@ function isPgUniqueViolation(error: unknown): boolean {
   }
   const cause = (error as { cause?: { code?: unknown } }).cause;
   return cause?.code === '23505';
+}
+
+function sanitizeMedia(raw: unknown): MessageMediaItem[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const out: MessageMediaItem[] = [];
+  let totalChars = 0;
+  for (const item of raw) {
+    if (out.length >= MAX_MEDIA_ITEMS_PER_MESSAGE) {
+      break;
+    }
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      continue;
+    }
+    const obj = item as Record<string, unknown>;
+    if (
+      typeof obj.kind !== 'string' ||
+      !isMediaKind(obj.kind) ||
+      typeof obj.name !== 'string' ||
+      !obj.name.trim() ||
+      typeof obj.mimeType !== 'string' ||
+      !isAllowedMediaMimeType(obj.mimeType) ||
+      typeof obj.dataUrl !== 'string'
+    ) {
+      continue;
+    }
+    const dataUrl = obj.dataUrl.trim();
+    const expectedPrefix = `data:${obj.mimeType};base64,`;
+    if (
+      dataUrl.length > MAX_MEDIA_DATA_URL_CHARS ||
+      totalChars + dataUrl.length > MAX_MEDIA_TOTAL_CHARS_PER_MESSAGE ||
+      !SAFE_IMAGE_DATA_URL_RE.test(dataUrl) ||
+      !dataUrl.startsWith(expectedPrefix) ||
+      !matchesImageMagicBytes(obj.mimeType, dataUrl.slice(expectedPrefix.length))
+    ) {
+      continue;
+    }
+    totalChars += dataUrl.length;
+    const clean: MessageMediaItem = {
+      kind: obj.kind,
+      name: obj.name.trim().slice(0, 160),
+      mimeType: obj.mimeType,
+      dataUrl,
+    };
+    if (typeof obj.width === 'number' && Number.isFinite(obj.width) && obj.width > 0) {
+      clean.width = Math.min(4096, Math.round(obj.width));
+    }
+    if (typeof obj.height === 'number' && Number.isFinite(obj.height) && obj.height > 0) {
+      clean.height = Math.min(4096, Math.round(obj.height));
+    }
+    if (
+      typeof obj.timestampSec === 'number' &&
+      Number.isFinite(obj.timestampSec) &&
+      obj.timestampSec >= 0
+    ) {
+      clean.timestampSec = Math.round(obj.timestampSec * 10) / 10;
+    }
+    if (typeof obj.sourceVideo === 'string' && obj.sourceVideo.trim()) {
+      clean.sourceVideo = obj.sourceVideo.trim().slice(0, 160);
+    }
+    out.push(clean);
+  }
+  return out;
 }
 
 function sanitizeTools(raw: unknown): ToolCallItem[] {
@@ -473,6 +585,7 @@ export class BridgeService {
     const role = isMessageRole(row.role) ? row.role : 'assistant';
     const status = isMessageStatus(row.status) ? row.status : 'done';
     const origin = isMessageOrigin(row.origin) ? row.origin : 'local';
+    const media = sanitizeMedia(row.mediaJson);
     return {
       id: row.id,
       sessionId: row.sessionId,
@@ -482,6 +595,7 @@ export class BridgeService {
       origin,
       contentMd: row.contentMd || '',
       tools: sanitizeTools(row.toolsJson),
+      ...(media.length > 0 ? { media } : {}),
       truncated: row.truncated,
       sourceCreatedAt: this.toIsoString(row.sourceCreatedAt),
     };
@@ -509,8 +623,24 @@ export class BridgeService {
     };
   }
 
-  private isCommandExpired(row: CommandRow, nowMs: number): boolean {
+  private isCommandExpired(
+    row: CommandRow,
+    nowMs: number,
+    busyPromptSessions?: ReadonlySet<string>,
+    recentlyUnblockedSessions?: ReadonlySet<string>,
+  ): boolean {
     if (row.status === 'pending') {
+      if (row.cmdType === 'send_prompt') {
+        if (busyPromptSessions?.has(row.sessionId)) {
+          const refMs = Math.max(row.createdAt.getTime(), row.updatedAt.getTime());
+          return nowMs - refMs > QUEUED_BEHIND_ACTIVE_TTL_MS;
+        }
+        if (recentlyUnblockedSessions?.has(row.sessionId)) {
+          return false;
+        }
+        const refMs = Math.max(row.createdAt.getTime(), row.updatedAt.getTime());
+        return nowMs - refMs > PENDING_COMMAND_TTL_MS;
+      }
       return nowMs - row.createdAt.getTime() > PENDING_COMMAND_TTL_MS;
     }
     const claimedRef = (row.claimedAt ?? row.updatedAt ?? row.createdAt).getTime();
@@ -528,7 +658,8 @@ export class BridgeService {
   }
 
   /**
-   * 惰性租约回收：仅在确实检出超时僵尸指令时写库，稳态只读查询零写入。
+   * 惰性租约回收：按观察到的原始状态分桶条件更新，防止误杀并发已被认领/执行的指令；
+   * 当阻塞中的活跃 send_prompt 刚结束或超时时，顺带刷新后续排队 pending 指令的起始计时窗口。
    */
   private async expireStaleCommands(scope?: {
     sessionId?: string;
@@ -549,31 +680,103 @@ export class BridgeService {
       .orderBy(asc(bridgeCommands.createdAt))
       .limit(50);
 
-    const now = new Date();
-    const nowMs = now.getTime();
-    const expiredIds: string[] = activeRows
-      .filter((row: CommandRow) => this.isCommandExpired(row, nowMs))
-      .map((row: CommandRow) => row.id);
-
-    if (expiredIds.length === 0) {
+    if (activeRows.length === 0) {
       return;
     }
 
-    await this.db
-      .update(bridgeCommands)
-      .set({
-        status: 'failed',
-        errorMsg: '指令超时或本机守护进程已断开，请重试',
-        completedAt: now,
-        updatedAt: now,
-      })
-      .where(
-        and(
-          inArray(bridgeCommands.id, expiredIds),
-          inArray(bridgeCommands.status, ACTIVE_COMMAND_STATUSES),
-        ),
-      );
-    this.logger.warn(`Expired ${expiredIds.length} stale bridge command(s).`);
+    const now = new Date();
+    const nowMs = now.getTime();
+    const busyPromptSessions = new Set<string>();
+    const pendingPromptSessions = new Set<string>();
+
+    for (const row of activeRows) {
+      if (row.cmdType !== 'send_prompt') {
+        continue;
+      }
+      if (
+        (row.status === 'claimed' || row.status === 'running') &&
+        !this.isCommandExpired(row, nowMs)
+      ) {
+        busyPromptSessions.add(row.sessionId);
+      } else if (row.status === 'pending') {
+        pendingPromptSessions.add(row.sessionId);
+      }
+    }
+
+    // 对刚解除阻塞的会话给予 PENDING_COMMAND_TTL_MS 宽限，防止排队 >90s 的 pending 指令在上一轮结束瞬间被误杀
+    const recentlyUnblockedSessions = new Set<string>();
+    const unblockedCheckList = Array.from(pendingPromptSessions).filter(
+      (sid: string) => !busyPromptSessions.has(sid),
+    );
+    if (unblockedCheckList.length > 0) {
+      const graceCutoff = new Date(nowMs - PENDING_COMMAND_TTL_MS);
+      const recentCompleted: Array<{ sessionId: string }> = await this.db
+        .select({ sessionId: bridgeCommands.sessionId })
+        .from(bridgeCommands)
+        .where(
+          and(
+            inArray(bridgeCommands.sessionId, unblockedCheckList),
+            eq(bridgeCommands.cmdType, 'send_prompt'),
+            inArray(bridgeCommands.status, ['done', 'failed']),
+            gte(bridgeCommands.completedAt, graceCutoff),
+          ),
+        );
+      for (const r of recentCompleted) {
+        recentlyUnblockedSessions.add(r.sessionId);
+      }
+    }
+
+    const expiredByStatus = new Map<CommandStatus, string[]>();
+    const expiredBusyPromptSessions = new Set<string>();
+    for (const row of activeRows) {
+      if (!this.isCommandExpired(row, nowMs, busyPromptSessions, recentlyUnblockedSessions)) {
+        continue;
+      }
+      const st: CommandStatus = isCommandStatus(row.status) ? row.status : 'pending';
+      const bucket = expiredByStatus.get(st) ?? [];
+      bucket.push(row.id);
+      expiredByStatus.set(st, bucket);
+      if (row.cmdType === 'send_prompt' && (st === 'claimed' || st === 'running')) {
+        expiredBusyPromptSessions.add(row.sessionId);
+      }
+    }
+
+    let totalExpired = 0;
+    for (const [observedStatus, ids] of expiredByStatus.entries()) {
+      const res = await this.db
+        .update(bridgeCommands)
+        .set({
+          status: 'failed',
+          errorMsg: '指令超时或本机守护进程已断开，请重试',
+          completedAt: now,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            inArray(bridgeCommands.id, ids),
+            eq(bridgeCommands.status, observedStatus),
+          ),
+        )
+        .returning({ id: bridgeCommands.id });
+      totalExpired += res.length;
+    }
+
+    if (expiredBusyPromptSessions.size > 0) {
+      await this.db
+        .update(bridgeCommands)
+        .set({ updatedAt: now })
+        .where(
+          and(
+            inArray(bridgeCommands.sessionId, Array.from(expiredBusyPromptSessions)),
+            eq(bridgeCommands.cmdType, 'send_prompt'),
+            eq(bridgeCommands.status, 'pending'),
+          ),
+        );
+    }
+
+    if (totalExpired > 0) {
+      this.logger.warn(`Expired ${totalExpired} stale bridge command(s).`);
+    }
   }
 
   private async getPrimaryHost(): Promise<HostRow | null> {
@@ -673,6 +876,29 @@ export class BridgeService {
     const orderedMessages: BridgeMessageView[] = messageRows
       .reverse()
       .map((row: MessageRow) => this.mapMessage(row));
+
+    // 控制单次详情响应的累计内联媒体体积（由新到旧优先保留，避免 900ms 轮询引发多 MB 流量放大或超网关上限）
+    let keptMediaMsgs = 0;
+    let keptMediaChars = 0;
+    for (let i = orderedMessages.length - 1; i >= 0; i -= 1) {
+      const msg = orderedMessages[i];
+      if (!msg.media || msg.media.length === 0) {
+        continue;
+      }
+      const msgChars = msg.media.reduce(
+        (acc: number, item: MessageMediaItem) => acc + item.dataUrl.length,
+        0,
+      );
+      if (
+        keptMediaMsgs >= MAX_RESPONSE_MEDIA_MESSAGES ||
+        keptMediaChars + msgChars > MAX_RESPONSE_MEDIA_TOTAL_CHARS
+      ) {
+        delete msg.media;
+        continue;
+      }
+      keptMediaMsgs += 1;
+      keptMediaChars += msgChars;
+    }
 
     const pendingRows: CommandRow[] = await this.db
       .select()
@@ -1018,6 +1244,163 @@ export class BridgeService {
     return { session: this.mapSession(updated[0]) };
   }
 
+  async updatePendingCommand(
+    sessionId: string,
+    commandId: string,
+    dto: UpdatePendingCommandRequest,
+  ): Promise<CommandUpdatedResponse> {
+    const trimmed = dto.text.trim();
+    if (!trimmed) {
+      throw new BadRequestException('指令内容不能为空');
+    }
+    const session: SessionRow | null = await this.findSessionRow(sessionId);
+    if (!session) {
+      throw new NotFoundException('未找到该会话，请返回列表刷新');
+    }
+    const capabilities = sanitizeCapabilities(session.capabilitiesJson);
+    if (capabilities?.canSendPrompt === false) {
+      throw new ConflictException('该会话当前为只读状态，本机未启用可遥控 CLI');
+    }
+    if (
+      dto.mode &&
+      capabilities &&
+      capabilities.supportedModes.length > 0 &&
+      !capabilities.supportedModes.includes(dto.mode)
+    ) {
+      throw new BadRequestException('当前会话不支持所选执行模式');
+    }
+
+    await this.expireStaleCommands({ sessionId: session.sessionId });
+
+    const existingRows: CommandRow[] = await this.db
+      .select()
+      .from(bridgeCommands)
+      .where(
+        and(
+          eq(bridgeCommands.id, commandId),
+          eq(bridgeCommands.sessionId, session.sessionId),
+          eq(bridgeCommands.hostId, session.hostId),
+        ),
+      )
+      .limit(1);
+
+    if (existingRows.length === 0) {
+      throw new NotFoundException('未找到该排队指令');
+    }
+    const existing = existingRows[0];
+    if (existing.cmdType !== 'send_prompt') {
+      throw new BadRequestException('仅支持编辑排队中的对话指令');
+    }
+    if (existing.status !== 'pending') {
+      throw new ConflictException(
+        existing.status === 'claimed' || existing.status === 'running'
+          ? '该指令已被本机认领执行，无法修改；如需中断请点右上角停止'
+          : '该指令已结束，无法修改',
+      );
+    }
+
+    const prevPayload =
+      existing.payloadJson && typeof existing.payloadJson === 'object'
+        ? (existing.payloadJson as CommandPayload)
+        : {};
+    const nextMode: ExecMode =
+      dto.mode ??
+      (typeof prevPayload.mode === 'string' && isExecMode(prevPayload.mode)
+        ? prevPayload.mode
+        : capabilities?.supportedModes?.[0] ?? 'accept-edits');
+
+    const now = new Date();
+    const updated: CommandRow[] = await this.db
+      .update(bridgeCommands)
+      .set({
+        payloadJson: { text: trimmed, mode: nextMode },
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(bridgeCommands.id, commandId),
+          eq(bridgeCommands.sessionId, session.sessionId),
+          eq(bridgeCommands.hostId, session.hostId),
+          eq(bridgeCommands.cmdType, 'send_prompt'),
+          eq(bridgeCommands.status, 'pending'),
+        ),
+      )
+      .returning();
+
+    if (updated.length === 0) {
+      throw new ConflictException('该指令已被本机认领执行，无法修改');
+    }
+    this.logger.log(
+      `Updated pending send_prompt id=${commandId} for session=${session.sessionId} mode=${nextMode}`,
+    );
+    return { command: this.mapCommand(updated[0]) };
+  }
+
+  async cancelPendingCommand(
+    sessionId: string,
+    commandId: string,
+  ): Promise<CommandUpdatedResponse> {
+    const session: SessionRow | null = await this.findSessionRow(sessionId);
+    if (!session) {
+      throw new NotFoundException('未找到该会话，请返回列表刷新');
+    }
+
+    const now = new Date();
+    const updated: CommandRow[] = await this.db
+      .update(bridgeCommands)
+      .set({
+        status: 'canceled',
+        errorMsg: '',
+        completedAt: now,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(bridgeCommands.id, commandId),
+          eq(bridgeCommands.sessionId, session.sessionId),
+          eq(bridgeCommands.hostId, session.hostId),
+          eq(bridgeCommands.cmdType, 'send_prompt'),
+          eq(bridgeCommands.status, 'pending'),
+        ),
+      )
+      .returning();
+
+    if (updated.length > 0) {
+      this.logger.log(
+        `Canceled pending send_prompt id=${commandId} for session=${session.sessionId}`,
+      );
+      return { command: this.mapCommand(updated[0]) };
+    }
+
+    const existingRows: CommandRow[] = await this.db
+      .select()
+      .from(bridgeCommands)
+      .where(
+        and(
+          eq(bridgeCommands.id, commandId),
+          eq(bridgeCommands.sessionId, session.sessionId),
+          eq(bridgeCommands.hostId, session.hostId),
+        ),
+      )
+      .limit(1);
+
+    if (existingRows.length === 0) {
+      throw new NotFoundException('未找到该排队指令');
+    }
+    const existing = existingRows[0];
+    if (existing.cmdType !== 'send_prompt') {
+      throw new BadRequestException('仅支持撤回排队中的对话指令');
+    }
+    if (existing.status === 'canceled') {
+      return { command: this.mapCommand(existing) };
+    }
+    throw new ConflictException(
+      existing.status === 'claimed' || existing.status === 'running'
+        ? '该指令已被本机认领执行，无法撤回；如需中断请点右上角停止'
+        : '该指令已结束，无需撤回',
+    );
+  }
+
   /* ==================== OpenAPI (Local Daemon -> Cloud) ==================== */
 
   async handleDaemonSync(dto: BridgeSyncRequest): Promise<BridgeSyncResponse> {
@@ -1226,14 +1609,29 @@ export class BridgeService {
             if (activeCmdIds.length > 0) {
               idleConds.push(notInArray(bridgeCommands.id, activeCmdIds));
             }
-            await tx
+            const reconciledIdle = await tx
               .update(bridgeCommands)
               .set({
                 status: 'done',
                 completedAt: now,
                 updatedAt: now,
               })
-              .where(and(...idleConds));
+              .where(and(...idleConds))
+              .returning({ sessionId: bridgeCommands.sessionId });
+            if (reconciledIdle.length > 0) {
+              const sids = Array.from(new Set(reconciledIdle.map((r) => r.sessionId)));
+              await tx
+                .update(bridgeCommands)
+                .set({ updatedAt: now })
+                .where(
+                  and(
+                    eq(bridgeCommands.hostId, dto.hostId),
+                    inArray(bridgeCommands.sessionId, sids),
+                    eq(bridgeCommands.cmdType, 'send_prompt'),
+                    eq(bridgeCommands.status, 'pending'),
+                  ),
+                );
+            }
           }
 
           if (errorSessionIds.length > 0) {
@@ -1247,7 +1645,7 @@ export class BridgeService {
             if (activeCmdIds.length > 0) {
               errConds.push(notInArray(bridgeCommands.id, activeCmdIds));
             }
-            await tx
+            const reconciledErr = await tx
               .update(bridgeCommands)
               .set({
                 status: 'failed',
@@ -1255,7 +1653,22 @@ export class BridgeService {
                 completedAt: now,
                 updatedAt: now,
               })
-              .where(and(...errConds));
+              .where(and(...errConds))
+              .returning({ sessionId: bridgeCommands.sessionId });
+            if (reconciledErr.length > 0) {
+              const sids = Array.from(new Set(reconciledErr.map((r) => r.sessionId)));
+              await tx
+                .update(bridgeCommands)
+                .set({ updatedAt: now })
+                .where(
+                  and(
+                    eq(bridgeCommands.hostId, dto.hostId),
+                    inArray(bridgeCommands.sessionId, sids),
+                    eq(bridgeCommands.cmdType, 'send_prompt'),
+                    eq(bridgeCommands.status, 'pending'),
+                  ),
+                );
+            }
           }
         }
 
@@ -1298,6 +1711,8 @@ export class BridgeService {
           throw new ForbiddenException(`会话 ${sessionId} 不归属主机 ${dto.hostId}`);
         }
         const key = `${sessionId}:${msg.stepIndex}`;
+        const cleanMedia =
+          msg.media !== undefined ? sanitizeMedia(msg.media) : undefined;
         deduped.set(key, {
           sessionId,
           stepIndex: msg.stepIndex,
@@ -1306,6 +1721,7 @@ export class BridgeService {
           origin: msg.origin,
           contentMd: msg.contentMd,
           toolsJson: msg.tools ?? [],
+          mediaJson: cleanMedia && cleanMedia.length > 0 ? cleanMedia : null,
           truncated: msg.truncated ?? false,
           sourceCreatedAt: this.parseTimestamp(msg.sourceCreatedAt),
           updatedAt: now,
@@ -1330,6 +1746,7 @@ export class BridgeService {
               origin: sql`excluded.origin`,
               contentMd: sql`excluded.content_md`,
               toolsJson: sql`excluded.tools_json`,
+              mediaJson: sql`COALESCE(excluded.media_json, ${bridgeMessages.mediaJson})`,
               truncated: sql`excluded.truncated`,
               sourceCreatedAt: sql`excluded.source_created_at`,
               updatedAt: now,
@@ -1380,18 +1797,63 @@ export class BridgeService {
       .where(eq(bridgeHosts.hostId, dto.hostId));
 
     const claimed: BridgeCommandView[] = await this.db.transaction(async (tx) => {
-      const candidates: CommandRow[] = await tx
-        .select()
+      // 按 hostId 加事务级咨询锁，彻底消除并发 claimCommands 破坏同会话 send_prompt 串行认领的竞态
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${dto.hostId}))`);
+
+      // 同会话仅串行认领 1 条 send_prompt：当前轮执行期间，后续排队的指令保持 pending 供移动端随时编辑/撤回
+      const busyPromptRows: Array<{ sessionId: string }> = await tx
+        .select({ sessionId: bridgeCommands.sessionId })
         .from(bridgeCommands)
         .where(
           and(
             eq(bridgeCommands.hostId, dto.hostId),
-            eq(bridgeCommands.status, 'pending'),
+            eq(bridgeCommands.cmdType, 'send_prompt'),
+            inArray(bridgeCommands.status, CLAIMED_OR_RUNNING_STATUSES),
           ),
-        )
-        .orderBy(asc(bridgeCommands.createdAt))
-        .limit(limit)
+        );
+      const busyPromptSessions = new Set<string>(
+        busyPromptRows.map((r: { sessionId: string }) => r.sessionId),
+      );
+      const busyPromptList = Array.from(busyPromptSessions);
+
+      // SQL 层直接过滤被阻塞会话的 send_prompt，并将控制指令（停止/审批/刷新）排在对话指令前，杜绝队头饿死
+      const pendingConds = [
+        eq(bridgeCommands.hostId, dto.hostId),
+        eq(bridgeCommands.status, 'pending'),
+      ];
+      if (busyPromptList.length > 0) {
+        const notBlocked = or(
+          ne(bridgeCommands.cmdType, 'send_prompt'),
+          notInArray(bridgeCommands.sessionId, busyPromptList),
+        );
+        if (notBlocked) {
+          pendingConds.push(notBlocked);
+        }
+      }
+
+      const priorityExpr = sql<number>`CASE WHEN ${bridgeCommands.cmdType} = 'send_prompt' THEN 1 ELSE 0 END`;
+      const scanLimit = Math.min(50, Math.max(limit * 4, 20));
+      const pendingRows: CommandRow[] = await tx
+        .select()
+        .from(bridgeCommands)
+        .where(and(...pendingConds))
+        .orderBy(asc(priorityExpr), asc(bridgeCommands.createdAt))
+        .limit(scanLimit)
         .for('update', { skipLocked: true });
+
+      const candidates: CommandRow[] = [];
+      for (const row of pendingRows) {
+        if (candidates.length >= limit) {
+          break;
+        }
+        if (row.cmdType === 'send_prompt') {
+          if (busyPromptSessions.has(row.sessionId)) {
+            continue;
+          }
+          busyPromptSessions.add(row.sessionId);
+        }
+        candidates.push(row);
+      }
 
       if (candidates.length === 0) {
         return [];
@@ -1436,22 +1898,40 @@ export class BridgeService {
     const now = new Date();
     const isTerminal = dto.status === 'done' || dto.status === 'failed';
 
-    const updated: CommandRow[] = await this.db
-      .update(bridgeCommands)
-      .set({
-        status: dto.status,
-        errorMsg: dto.errorMsg ?? '',
-        completedAt: isTerminal ? now : null,
-        updatedAt: now,
-      })
-      .where(
-        and(
-          eq(bridgeCommands.id, dto.commandId),
-          eq(bridgeCommands.hostId, dto.hostId),
-          inArray(bridgeCommands.status, CLAIMED_OR_RUNNING_STATUSES),
-        ),
-      )
-      .returning();
+    const updated: CommandRow[] = await this.db.transaction(async (tx) => {
+      const rows: CommandRow[] = await tx
+        .update(bridgeCommands)
+        .set({
+          status: dto.status,
+          errorMsg: dto.errorMsg ?? '',
+          completedAt: isTerminal ? now : null,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(bridgeCommands.id, dto.commandId),
+            eq(bridgeCommands.hostId, dto.hostId),
+            inArray(bridgeCommands.status, CLAIMED_OR_RUNNING_STATUSES),
+          ),
+        )
+        .returning();
+
+      // 当前轮 send_prompt 到达终态时，立即刷新同会话后续排队 pending 指令的 updatedAt，重启 90s 认领计时窗口
+      if (rows.length > 0 && isTerminal && rows[0].cmdType === 'send_prompt') {
+        await tx
+          .update(bridgeCommands)
+          .set({ updatedAt: now })
+          .where(
+            and(
+              eq(bridgeCommands.hostId, dto.hostId),
+              eq(bridgeCommands.sessionId, rows[0].sessionId),
+              eq(bridgeCommands.cmdType, 'send_prompt'),
+              eq(bridgeCommands.status, 'pending'),
+            ),
+          );
+      }
+      return rows;
+    });
 
     if (updated.length === 0) {
       const existing: CommandRow[] = await this.db

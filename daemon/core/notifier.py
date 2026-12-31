@@ -66,10 +66,85 @@ _EVENT_STYLES: dict[str, dict[str, Any]] = {
         "cta_label": "查看异常详情",
         "urgency": "critical",
     },
+    "decision_needed": {
+        "header_title": "AI Agent 等待你决策或确认",
+        "tag": "待你决策",
+        "template": "orange",
+        "color": "orange",
+        "icon": {"tag": "standard_icon", "token": "chat_outlined", "color": "orange"},
+        "focus_heading": "本轮回复包含明确待确认问题，需要你决定下一步",
+        "cta_label": "打开会话回复决策",
+        "urgency": "critical",
+    },
+    "watchdog_alert": {
+        "header_title": "AI Agent 桥接服务异常",
+        "tag": "服务异常",
+        "template": "red",
+        "color": "red",
+        "icon": {"tag": "standard_icon", "token": "warning_outlined", "color": "red"},
+        "focus_heading": "本机底层 Agent 服务持续异常，请及时排查",
+        "cta_label": "打开移动端查看状态",
+        "urgency": "critical",
+    },
+    "watchdog_recovered": {
+        "header_title": "AI Agent 桥接服务已恢复",
+        "tag": "已恢复",
+        "template": "green",
+        "color": "green",
+        "icon": {"tag": "standard_icon", "token": "done_outlined", "color": "green"},
+        "focus_heading": "本机网络连接或 Agent 服务已自动恢复正常",
+        "cta_label": "打开移动端查看会话",
+        "urgency": "normal",
+    },
     "turn_ready": _TURN_READY_STYLE,
     # Backward-compatible alias for older callers/tests
     "long_done": _TURN_READY_STYLE,
 }
+
+_FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
+_INLINE_CODE_RE = re.compile(r"`[^`\n]{1,200}`")
+_POLITE_CLOSING_RE = re.compile(
+    r"(?i)(?:有问题随时找我|随时告诉我|如有(?:需要|问题|其他).*?随时|需要的话随时|欢迎随时(?:沟通|联系|告诉我|提问)|"
+    r"随时可以告诉我|feel free to (?:ask|reach out|let me know)|let me know if you (?:need|have|want) anything else)"
+)
+_DECISION_SIGNAL_RE = re.compile(
+    r"(?i)(?:"
+    r"请确认|确认现在|确认按以上|确认发送|确认执行|确认是否|确认[^。\n]{0,40}[？?吗]|"
+    r"回复\s*[「\"“\[]?\s*(?:确认|同意|好的|继续|是|已开通|已发布|好了)|"
+    r"需要你(?:确认|决定|选择|授权|拍板|回复|处理)|"
+    r"请你(?:确认|决定|选择|拍板)|"
+    r"请告诉我.*?(?:选|哪|是否|方案|倾向)|"
+    r"你(?:更)?倾向|希望采用哪种|请选择|选哪[个种一]|哪\s*[1-9]\s*[–-]\s*[1-9]\s*个|"
+    r"是否(?:需要|继续|执行|立即|现在|同意|采用|允许|确认|开启|关闭|删除|部署|发布|推送)[^。\n]{0,80}[？?吗呢]|"
+    r"(?:方案\s*[A1][\s\S]{0,180}方案\s*[B2]|方式\s*[1A][\s\S]{0,180}方式\s*[2B])[\s\S]{0,120}(?:[？?]|请|你|选|倾向|回复)|"
+    r"\b(?:please confirm|would you like me to|do you want me to|which option|choose one|confirm before)\b"
+    r")"
+)
+
+
+def extract_closing_prose_tail(text: str, max_chars: int = 650) -> str:
+    """Strip fenced/inline code on full Markdown BEFORE slicing the closing prose tail."""
+    if not text or not text.strip():
+        return ""
+    stripped = _FENCED_CODE_RE.sub(" ", text)
+    stripped = _INLINE_CODE_RE.sub(" ", stripped)
+    lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    return "\n".join(lines[-8:])[-max_chars:]
+
+
+def classify_turn_completion(text: str) -> str:
+    """Classify an assistant closing reply into 'decision_needed' (immediate) or 'turn_ready'."""
+    tail = extract_closing_prose_tail(text)
+    if not tail:
+        return "turn_ready"
+    cleaned_tail = _POLITE_CLOSING_RE.sub("", tail).strip()
+    if not cleaned_tail:
+        return "turn_ready"
+    if _DECISION_SIGNAL_RE.search(cleaned_tail):
+        return "decision_needed"
+    return "turn_ready"
 
 
 def _escape_lark_md_inline(text: str) -> str:
@@ -100,7 +175,7 @@ def format_duration_zh(seconds: float) -> str:
     return f"{hrs}小时{rem_m}分" if rem_m else f"{hrs}小时"
 
 
-def build_session_url(app_url: str, session_id: str) -> str:
+def build_app_home_url(app_url: str) -> str:
     raw = app_url.strip(" \t")
     if _CTRL_CHAR_RE.search(raw):
         return ""
@@ -121,15 +196,24 @@ def build_session_url(app_url: str, session_id: str) -> str:
         or parsed.fragment
     ):
         return ""
+    return f"https://{parsed.netloc}{parsed.path.rstrip('/')}"
+
+
+def build_session_url(app_url: str, session_id: str) -> str:
+    home = build_app_home_url(app_url)
+    if not home:
+        return ""
     try:
         sid = validate_session_key(session_id)
     except ValueError:
         return ""
     safe_sid = urllib.parse.quote(sid, safe=":-_.")
-    return f"https://{parsed.netloc}{parsed.path.rstrip('/')}/session/{safe_sid}"
+    return f"{home}/session/{safe_sid}"
 
 
-def _agent_label_for_session(session_id: str) -> str:
+def _agent_label_for_session(session_id: str, kind: str = "") -> str:
+    if kind in ("watchdog_alert", "watchdog_recovered") or session_id.startswith("system:"):
+        return "系统看门狗"
     try:
         agent_type, _ = parse_session_key(session_id)
         return AGENT_DISPLAY_NAMES.get(agent_type, agent_type)
@@ -151,6 +235,7 @@ def build_notification_card(
     """Build a Feishu Card 2.0 notification card compliant with P0-P7 visual gates."""
     style = _EVENT_STYLES.get(kind, _EVENT_STYLES["waiting"])
     color = style["color"]
+    is_watchdog = kind in ("watchdog_alert", "watchdog_recovered")
 
     clean_title, _ = redact_text(session_title.strip() or "(未命名会话)", max_chars=96)
     clean_ws, _ = redact_text(workspace.strip() or "-", max_chars=120)
@@ -158,12 +243,19 @@ def build_notification_card(
     clean_detail, _ = redact_text(detail.strip() or style["focus_heading"], max_chars=240)
     ts_display = timestamp_str or datetime.now().strftime("%H:%M:%S")
 
-    session_url = build_session_url(app_url, session_id)
-    status_value = (
-        f"待你查看 · 用时 {format_duration_zh(duration_sec)}"
-        if kind in ("turn_ready", "long_done") and duration_sec is not None
-        else style["tag"]
+    session_url = (
+        build_app_home_url(app_url)
+        if is_watchdog
+        else build_session_url(app_url, session_id)
     )
+    if kind in ("turn_ready", "long_done") and duration_sec is not None:
+        status_value = f"待你查看 · 用时 {format_duration_zh(duration_sec)}"
+    elif kind == "decision_needed" and duration_sec is not None and duration_sec >= 1.0:
+        status_value = f"待你决策 · 用时 {format_duration_zh(duration_sec)}"
+    elif is_watchdog and duration_sec is not None and duration_sec >= 1.0:
+        status_value = f"{style['tag']} · 持续 {format_duration_zh(duration_sec)}"
+    else:
+        status_value = style["tag"]
 
     highlight_elements: list[dict[str, Any]] = [
         {
@@ -227,6 +319,7 @@ def build_notification_card(
         if len(parts) >= 2:
             ws_short = f".../{parts[-2]}/{parts[-1]}"
 
+    subject_label = "服务" if is_watchdog else "会话"
     fields_block: dict[str, Any] = {
         "tag": "div",
         "fields": [
@@ -234,7 +327,7 @@ def build_notification_card(
                 "is_short": True,
                 "text": {
                     "tag": "lark_md",
-                    "content": f"**会话**\n{_escape_lark_md_inline(clean_title)}",
+                    "content": f"**{subject_label}**\n{_escape_lark_md_inline(clean_title)}",
                 },
             },
             {
@@ -281,7 +374,7 @@ def build_notification_card(
             }
         )
 
-    agent_label = _agent_label_for_session(session_id)
+    agent_label = _agent_label_for_session(session_id, kind=kind)
     safe_summary_title = clean_title.replace("<", "＜").replace(">", "＞")
     safe_summary_detail = " ".join(clean_detail.splitlines()).replace("<", "＜").replace(">", "＞")
     summary_preview = f"[{style['tag']}][{agent_label}] {safe_summary_title}：{safe_summary_detail}"[:140]
@@ -498,6 +591,25 @@ def send_feishu_card_via_lark_cli(
     return False, f"lark-cli returned ok!=true: {stdout[:300]}"
 
 
+def _build_desktop_notify_env() -> dict[str, str]:
+    """Minimal allowlist env for notify-send (zero inherited API secrets)."""
+    out: dict[str, str] = {}
+    for key in (
+        "PATH",
+        "HOME",
+        "LANG",
+        "LC_ALL",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_RUNTIME_DIR",
+    ):
+        val = os.environ.get(key)
+        if val is not None:
+            out[key] = val
+    return out
+
+
 def send_desktop_notification(
     title: str,
     body: str,
@@ -532,7 +644,7 @@ def send_desktop_notification(
             ],
             capture_output=True,
             timeout=3.0,
-            env=_build_sanitized_notify_env(),
+            env=_build_desktop_notify_env(),
             check=False,
         )
         return res.returncode == 0
@@ -546,11 +658,12 @@ class _SessionTrack:
     last_step_count: int = 0
     running_since: float | None = None
     last_waiting_sig: str = ""
+    last_decision_sig: str = ""
     last_sent_by_kind: dict[str, float] = field(default_factory=dict)
 
 
 class SessionAttentionMonitor:
-    """Edge-triggered notification state machine for waiting/error/long-turn completion events."""
+    """Edge-triggered notification state machine for waiting/decision/error/long-turn/watchdog events."""
 
     def __init__(
         self,
@@ -562,6 +675,7 @@ class SessionAttentionMonitor:
         feishu_webhook_secret: str = "",
         enable_desktop: bool = True,
         long_turn_threshold_sec: float = 180.0,
+        watchdog_threshold_sec: float = 180.0,
         cooldown_sec: float = 30.0,
         require_opt_in: bool = True,
         clock: Callable[[], float] = time.monotonic,
@@ -587,6 +701,7 @@ class SessionAttentionMonitor:
         self.feishu_webhook_secret = feishu_webhook_secret.strip()
         self.enable_desktop = enable_desktop
         self.long_turn_threshold_sec = max(0.0, float(long_turn_threshold_sec))
+        self.watchdog_threshold_sec = max(0.0, float(watchdog_threshold_sec))
         self.cooldown_sec = max(1.0, float(cooldown_sec))
         self.require_opt_in = bool(require_opt_in)
         self._clock = clock
@@ -605,6 +720,12 @@ class SessionAttentionMonitor:
         self._seeded = False
         self._tracks: dict[str, _SessionTrack] = {}
         self._allowed_session_ids: set[str] = set()
+        self._cloud_down_since: float | None = None
+        self._provider_seen_ready: set[str] = set()
+        self._provider_seen_live_transport: dict[str, str] = {}
+        self._provider_down_since: dict[str, float] = {}
+        self._provider_alerted: set[str] = set()
+        self._watchdog_last_sent: dict[str, float] = {}
         self._pool = (
             concurrent.futures.ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="bridge-notify"
@@ -849,7 +970,132 @@ class SessionAttentionMonitor:
                 dedup_seed=f"cmderr|{session_id}|{int(now // max(1.0, self.cooldown_sec))}|{error_msg[:80]}",
             )
 
-    def observe_sessions(self, session_patches: list[dict[str, Any]]) -> None:
+    def _can_send_watchdog_locked(self, key: str, now: float) -> bool:
+        min_gap = max(self.cooldown_sec, 30.0)
+        last_ts = self._watchdog_last_sent.get(key)
+        if last_ts is not None and (now - last_ts) < min_gap:
+            return False
+        self._watchdog_last_sent[key] = now
+        return True
+
+    def observe_cloud_connectivity(self, ok: bool) -> None:
+        """Watchdog for prolonged cloud/network disconnection recovery."""
+        if not self.enabled or self.watchdog_threshold_sec <= 0:
+            return
+        now = self._clock()
+        recovered_dur: float | None = None
+        with self._lock:
+            if not ok:
+                if self._cloud_down_since is None:
+                    self._cloud_down_since = now
+            else:
+                if self._cloud_down_since is not None:
+                    elapsed = now - self._cloud_down_since
+                    self._cloud_down_since = None
+                    if elapsed >= self.watchdog_threshold_sec and self._can_send_watchdog_locked(
+                        "cloud_recovered", now
+                    ):
+                        recovered_dur = elapsed
+
+        if recovered_dur is not None:
+            self._dispatch(
+                kind="watchdog_recovered",
+                session_id="system:cloud-watchdog",
+                session_title="本机云端连接",
+                workspace="-",
+                detail=(
+                    f"本机断网或云端失联 {format_duration_zh(recovered_dur)} 后已自动重连恢复，"
+                    "现在可正常查看与遥控活跃会话。"
+                ),
+                dedup_seed=f"watchdog-cloud-rec|{int(now // 30)}",
+                duration_sec=recovered_dur,
+            )
+
+    def observe_provider_health(self, agents_health: dict[str, dict[str, Any]]) -> None:
+        """Watchdog for previously-ready local Agent servers (including shared-server/app-server degradation)."""
+        if not self.enabled or self.watchdog_threshold_sec <= 0 or not agents_health:
+            return
+        now = self._clock()
+        events: list[tuple[str, str, str, str, str, float]] = []
+        live_transports = ("shared-server", "app-server")
+
+        with self._lock:
+            for atype, info in agents_health.items():
+                if not isinstance(info, dict):
+                    continue
+                is_ready = bool(info.get("ready"))
+                transport = str(info.get("transport") or "").strip().lower()
+                display_name = str(
+                    info.get("displayName") or AGENT_DISPLAY_NAMES.get(atype, atype)
+                )
+                detail_txt = str(info.get("detail") or "").strip()
+
+                expected_live = self._provider_seen_live_transport.get(atype)
+                if is_ready and transport in live_transports:
+                    self._provider_seen_live_transport[atype] = transport
+                    expected_live = transport
+
+                # Healthy if ready AND (if a live shared transport was seen earlier, it is still live)
+                is_healthy = is_ready and (expected_live is None or transport == expected_live)
+
+                if is_healthy:
+                    self._provider_seen_ready.add(atype)
+                    down_since = self._provider_down_since.pop(atype, None)
+                    if atype in self._provider_alerted:
+                        self._provider_alerted.discard(atype)
+                        dur = (now - down_since) if down_since is not None else 0.0
+                        if self._can_send_watchdog_locked(f"prov_rec:{atype}", now):
+                            events.append(
+                                (
+                                    "watchdog_recovered",
+                                    f"system:provider-{atype}",
+                                    f"{display_name} 本机服务",
+                                    f"{display_name} 本机服务已恢复就绪（此前异常持续 {format_duration_zh(dur)}）。",
+                                    f"watchdog-prov-rec|{atype}|{int(now // 30)}",
+                                    dur,
+                                )
+                            )
+                else:
+                    if atype not in self._provider_seen_ready:
+                        continue
+                    down_since = self._provider_down_since.setdefault(atype, now)
+                    dur = now - down_since
+                    if dur >= self.watchdog_threshold_sec and atype not in self._provider_alerted:
+                        if self._can_send_watchdog_locked(f"prov_down:{atype}", now):
+                            self._provider_alerted.add(atype)
+                            if is_ready and expected_live and transport != expected_live:
+                                reason = f"（共享服务 {expected_live} 已降级为 {transport or 'fallback'}）"
+                            elif detail_txt:
+                                reason = f"：{detail_txt}"
+                            else:
+                                reason = "，请检查本机进程状态。"
+                            events.append(
+                                (
+                                    "watchdog_alert",
+                                    f"system:provider-{atype}",
+                                    f"{display_name} 本机服务",
+                                    f"{display_name} 本机服务已持续异常 {format_duration_zh(dur)}{reason}",
+                                    f"watchdog-prov-down|{atype}|{int(down_since)}",
+                                    dur,
+                                )
+                            )
+
+        for kind, sid, title, detail, seed, dur in events:
+            self._dispatch(
+                kind=kind,
+                session_id=sid,
+                session_title=title,
+                workspace="-",
+                detail=detail,
+                dedup_seed=seed,
+                duration_sec=dur,
+            )
+
+    def observe_sessions(
+        self,
+        session_patches: list[dict[str, Any]],
+        assistant_tails: dict[str, str] | None = None,
+    ) -> None:
         """Observe periodic top-level session snapshots and fire edge-triggered alerts."""
         if not self.enabled:
             return
@@ -971,12 +1217,47 @@ class SessionAttentionMonitor:
                     if (
                         prev_state in ("running", "waiting")
                         and track.running_since is not None
-                        and self.long_turn_threshold_sec > 0
                         and self._is_session_allowed_locked(sid)
                     ):
                         elapsed = now - track.running_since
-                        if elapsed >= self.long_turn_threshold_sec and self._can_send_locked(
-                            track, "turn_ready", now
+                        closing_text = (
+                            (assistant_tails or {}).get(sid) or preview or ""
+                        ).strip()
+                        outcome = classify_turn_completion(closing_text)
+                        decision_sig = f"{step_count}|{source_updated}"
+                        if outcome == "decision_needed":
+                            if (
+                                track.last_decision_sig != decision_sig
+                                and self._can_send_locked(track, "decision_needed", now)
+                            ):
+                                track.last_decision_sig = decision_sig
+                                snippet_src = closing_text or preview
+                                snippet_lines = [
+                                    ln.strip()
+                                    for ln in snippet_src.splitlines()
+                                    if ln.strip()
+                                ]
+                                detail_snippet = " ".join(snippet_lines[-3:])[-200:]
+                                detail = (
+                                    f"回复摘要：{detail_snippet}"
+                                    if detail_snippet
+                                    else "本轮回复包含待你决策或确认的问题，请查看并回复。"
+                                )
+                                events_to_send.append(
+                                    (
+                                        "decision_needed",
+                                        sid,
+                                        title,
+                                        workspace,
+                                        detail,
+                                        f"decision|{sid}|{step_count}|{source_updated}",
+                                        elapsed,
+                                    )
+                                )
+                        elif (
+                            self.long_turn_threshold_sec > 0
+                            and elapsed >= self.long_turn_threshold_sec
+                            and self._can_send_locked(track, "turn_ready", now)
                         ):
                             detail = (
                                 f"最新回复：{preview[:160]}"

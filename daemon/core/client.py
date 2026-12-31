@@ -12,7 +12,7 @@ import time
 import urllib.parse
 from typing import Any
 
-MAX_BATCH_BYTES = 240_000
+MAX_BATCH_BYTES = 550_000
 MAX_BATCH_MESSAGES = 15
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})

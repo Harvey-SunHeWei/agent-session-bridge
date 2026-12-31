@@ -3,9 +3,11 @@ import { axiosForBackend } from '@lark-apaas/client-toolkit/utils/getAxiosForBac
 import type {
   BridgeOverviewResponse,
   CommandEnqueuedResponse,
+  CommandUpdatedResponse,
   RespondInteractionRequest,
   SendPromptRequest,
   SessionDetailResponse,
+  UpdatePendingCommandRequest,
   UpdateSessionNotifyRequest,
   UpdateSessionNotifyResponse,
 } from '@shared/api.interface';
@@ -175,6 +177,46 @@ export async function updateSessionNotify(
     );
   } catch (error: unknown) {
     logger.error('更新会话提醒开关失败', error);
+    throw error;
+  }
+}
+
+export async function updatePendingCommand(
+  sessionId: string,
+  commandId: string,
+  payload: UpdatePendingCommandRequest,
+): Promise<CommandUpdatedResponse> {
+  try {
+    const encodedSid = encodeURIComponent(sessionId);
+    const encodedCmd = encodeURIComponent(commandId);
+    const response = await axiosForBackend.patch<CommandUpdatedResponse>(
+      resolveApiPath(`/api/bridge/sessions/${encodedSid}/commands/${encodedCmd}`),
+      payload,
+    );
+    return assertValidResponse(response, (data: CommandUpdatedResponse) =>
+      Boolean(data.command && typeof data.command.id === 'string'),
+    );
+  } catch (error: unknown) {
+    logger.error('修改排队指令失败', error);
+    throw error;
+  }
+}
+
+export async function cancelPendingCommand(
+  sessionId: string,
+  commandId: string,
+): Promise<CommandUpdatedResponse> {
+  try {
+    const encodedSid = encodeURIComponent(sessionId);
+    const encodedCmd = encodeURIComponent(commandId);
+    const response = await axiosForBackend.delete<CommandUpdatedResponse>(
+      resolveApiPath(`/api/bridge/sessions/${encodedSid}/commands/${encodedCmd}`),
+    );
+    return assertValidResponse(response, (data: CommandUpdatedResponse) =>
+      Boolean(data.command && typeof data.command.id === 'string'),
+    );
+  } catch (error: unknown) {
+    logger.error('撤回排队指令失败', error);
     throw error;
   }
 }
