@@ -41,6 +41,92 @@ _SESSION_EQ_PREFIXES = ("--resume=", "-r=", "--session-id=")
 _FD_SESSION_RE = re.compile(
     r"/([A-Za-z0-9][A-Za-z0-9._-]{3,111})\.(?:jsonl(?:\.lock)?|lock)$"
 )
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]{0,32}[ -/]{0,4}[@-~]")
+_TASK_STATUS_ZH: dict[str, str] = {
+    "completed": "已完成",
+    "failed": "执行失败",
+    "error": "执行失败",
+    "killed": "已中止",
+    "canceled": "已取消",
+    "cancelled": "已取消",
+    "timed_out": "已超时",
+    "timeout": "已超时",
+}
+_AUTH_STUB_REPLIES = frozenset(
+    {
+        "not logged in · please run /login",
+        "invalid api key · please run /login",
+    }
+)
+
+
+def _extract_xml_tag(text: str, tag: str) -> str:
+    """Linear-time substring XML tag extractor (ReDoS-free)."""
+    open_tok = f"<{tag}>"
+    close_tok = f"</{tag}>"
+    start = text.find(open_tok)
+    if start == -1:
+        return ""
+    val_start = start + len(open_tok)
+    end = text.find(close_tok, val_start)
+    if end == -1:
+        return ""
+    return text[val_start:end].strip()
+
+
+def _classify_claude_user_text(
+    entry: dict[str, Any], raw_text: str
+) -> tuple[str, str] | None:
+    """Normalize Claude internal XML user entries into clean `(role, text)` or `None`."""
+    stripped = raw_text.lstrip()
+    if not stripped:
+        return None
+
+    origin = entry.get("origin")
+    origin_kind = str(origin.get("kind") or "") if isinstance(origin, dict) else ""
+
+    if origin_kind == "task-notification" or stripped.startswith("<task-notification>"):
+        summary = _extract_xml_tag(stripped, "summary")
+        status_raw = _extract_xml_tag(stripped, "status").lower()
+        task_id = _extract_xml_tag(stripped, "task-id")
+        status_zh = _TASK_STATUS_ZH.get(status_raw, status_raw)
+        if summary:
+            prefix = f"后台任务{status_zh}" if status_zh else "后台任务通知"
+            return "system", f"{prefix}：{summary}"
+        if task_id:
+            prefix = f"后台任务{status_zh}" if status_zh else "后台任务通知"
+            return "system", f"{prefix} ({task_id})"
+        return "system", "后台任务状态已更新"
+
+    if stripped.startswith(("<command-name>", "<command-message>")):
+        cmd_name = _extract_xml_tag(stripped, "command-name")
+        cmd_msg = _extract_xml_tag(stripped, "command-message")
+        cmd_args = _extract_xml_tag(stripped, "command-args")
+        label = cmd_name or (f"/{cmd_msg}" if cmd_msg and not cmd_msg.startswith("/") else cmd_msg)
+        if label:
+            return "user", f"{label} {cmd_args}".strip() if cmd_args else label
+        return None
+
+    if stripped.startswith("<local-command-stdout>"):
+        inner = _extract_xml_tag(stripped, "local-command-stdout")
+        cleaned = _ANSI_CSI_RE.sub("", inner)
+        lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+        if not lines:
+            return None
+        return "system", "\n".join(lines)
+
+    return "user", raw_text
+
+
+def _is_internal_plugin_project(proj_dir_name: str = "", raw_cwd: str = "") -> bool:
+    """Return True if a Claude project dir or cwd belongs to background plugin observers."""
+    name_low = proj_dir_name.lower()
+    if "--claude-mem-" in name_low or name_low.endswith("--claude-mem") or "--claude-plugins-" in name_low:
+        return True
+    cwd_norm = raw_cwd.replace("\\", "/").lower()
+    if "/.claude-mem/" in cwd_norm or cwd_norm.endswith("/.claude-mem") or "/.claude/plugins/" in cwd_norm:
+        return True
+    return False
 
 _summary_cache_lock = threading.Lock()
 # key: (resolved_path_str, inode, size, mtime_ns) -> parsed raw summary dict or None
@@ -652,7 +738,8 @@ def parse_claude_lines(
                 if entry.get("isMeta") is True:
                     continue
                 user_text, _ = _extract_user_blocks(entry)
-                if user_text:
+                classified = _classify_claude_user_text(entry, user_text) if user_text else None
+                if classified is not None:
                     step_idx = abs_idx if base_line_index is not None else sim_next_step
                     sim_next_step += 1
                     first_pos_by_step[step_idx] = i
@@ -757,26 +844,29 @@ def parse_claude_lines(
                     upsert_msg(copy.deepcopy(last_assistant))
 
             if user_text:
-                clean_text, truncated = redact_text(user_text, max_chars=MAX_CONTENT_CHARS)
-                step_idx = abs_idx if base_line_index is not None else next_step_index
-                next_step_index += 1
-                last_assistant = None
-                tool_cursor = 0
-                last_asst_msg_id = ""
-                last_asst_tool_ids = []
-                upsert_msg(
-                    {
-                        "sessionId": native_id,
-                        "stepIndex": step_idx,
-                        "role": "user",
-                        "status": "done",
-                        "origin": "local",
-                        "contentMd": clean_text,
-                        "tools": [],
-                        "truncated": truncated,
-                        "sourceCreatedAt": created_at,
-                    }
-                )
+                classified = _classify_claude_user_text(entry, user_text)
+                if classified is not None:
+                    msg_role, norm_text = classified
+                    clean_text, truncated = redact_text(norm_text, max_chars=MAX_CONTENT_CHARS)
+                    step_idx = abs_idx if base_line_index is not None else next_step_index
+                    next_step_index += 1
+                    last_assistant = None
+                    tool_cursor = 0
+                    last_asst_msg_id = ""
+                    last_asst_tool_ids = []
+                    upsert_msg(
+                        {
+                            "sessionId": native_id,
+                            "stepIndex": step_idx,
+                            "role": msg_role,
+                            "status": "done",
+                            "origin": "local",
+                            "contentMd": clean_text,
+                            "tools": [],
+                            "truncated": truncated,
+                            "sourceCreatedAt": created_at,
+                        }
+                    )
             continue
 
         if etype == "assistant":
@@ -863,7 +953,9 @@ def parse_claude_lines(
 
 
 def _inspect_session_file(path: Path, native_id: str) -> dict[str, Any] | None:
-    """Parse lightweight session metadata for summary listing; returns None for sidechains/empty."""
+    """Parse lightweight session metadata for summary listing; returns None for sidechains/empty/plugin noise."""
+    if _is_internal_plugin_project(path.parent.name):
+        return None
     fd: int | None = None
     try:
         fd, st = _open_regular_nofollow(path)
@@ -912,6 +1004,8 @@ def _inspect_session_file(path: Path, native_id: str) -> dict[str, Any] | None:
     latest_last_prompt = ""
     first_user_text = ""
     last_preview_raw = ""
+    last_asst_text_raw = ""
+    has_any_tool_use = False
     latest_ts_raw: Any = None
     saw_any_sidechain_msg = False
     visible_step_count = 0
@@ -959,34 +1053,48 @@ def _inspect_session_file(path: Path, native_id: str) -> dict[str, Any] | None:
                 continue
             user_text, _ = _extract_user_blocks(obj)
             if user_text:
-                visible_step_count += 1
-                last_asst_msg_id = ""
-                if not first_user_text:
-                    for fl in user_text.splitlines():
-                        fl_s = fl.strip()
-                        if fl_s:
-                            first_user_text = fl_s[:120]
-                            break
-                last_preview_raw = user_text
+                classified = _classify_claude_user_text(obj, user_text)
+                if classified is not None:
+                    msg_role, norm_text = classified
+                    visible_step_count += 1
+                    last_asst_msg_id = ""
+                    if msg_role == "user" and not first_user_text:
+                        for fl in norm_text.splitlines():
+                            fl_s = fl.strip()
+                            if fl_s:
+                                first_user_text = fl_s[:120]
+                                break
+                    last_preview_raw = norm_text
             continue
 
         if etype == "assistant":
             msg_id, asst_text, tool_uses = _extract_assistant_blocks(obj)
             if not asst_text and not tool_uses:
                 continue
+            if tool_uses:
+                has_any_tool_use = True
             if not (msg_id and msg_id == last_asst_msg_id):
                 visible_step_count += 1
                 last_asst_msg_id = msg_id
             if asst_text:
                 last_preview_raw = asst_text
+                last_asst_text_raw = asst_text
             elif tool_uses:
                 names = [str(tu.get("name") or "tool") for tu in tool_uses[:3]]
                 last_preview_raw = f"[工具: {', '.join(names)}]"
             continue
 
-    # Filter out sidechain-only files and empty/metadata-only files
+    # Filter out plugin observer directories, unauthenticated shell stubs, sidechain-only, and empty files
     result: dict[str, Any] | None
     if visible_step_count <= 0:
+        result = None
+    elif _is_internal_plugin_project(path.parent.name, raw_cwd):
+        result = None
+    elif (
+        visible_step_count <= 2
+        and not has_any_tool_use
+        and last_asst_text_raw.strip().lower() in _AUTH_STUB_REPLIES
+    ):
         result = None
     elif saw_any_sidechain_msg and not first_user_text and visible_step_count == 0:
         result = None
@@ -1058,6 +1166,8 @@ def list_active_sessions(
 
     for proj_entry in proj_entries:
         if proj_entry.is_symlink() or not proj_entry.is_dir(follow_symlinks=False):
+            continue
+        if _is_internal_plugin_project(proj_entry.name):
             continue
         try:
             file_entries = list(os.scandir(proj_entry.path))

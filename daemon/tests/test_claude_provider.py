@@ -1256,5 +1256,171 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "re
             self.assertFalse(mh.capabilities.can_send_prompt)
 
 
+class ClaudeInternalNoiseAndPluginFilterTests(unittest.TestCase):
+    def setUp(self) -> None:
+        _summary_cache.clear()
+
+    def test_normalizes_task_notification_commands_and_local_stdout(self) -> None:
+        lines = [
+            json.dumps(
+                {
+                    "type": "user",
+                    "timestamp": "2027-01-01T10:00:00Z",
+                    "message": {
+                        "role": "user",
+                        "content": "<command-message>ry-data-collector-release</command-message>\n<command-name>/ry-data-collector-release</command-name>",
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "user",
+                    "timestamp": "2027-01-01T10:00:05Z",
+                    "origin": {"kind": "task-notification"},
+                    "message": {
+                        "role": "user",
+                        "content": (
+                            "<task-notification>\n"
+                            "<task-id>b94c6f5lb</task-id>\n"
+                            "<tool-use-id>call_00_abc</tool-use-id>\n"
+                            "<output-file>/tmp/claude-1000/secret/tasks/b94c6f5lb.output</output-file>\n"
+                            "<status>completed</status>\n"
+                            '<summary>Background command "Start catalog candidate build" completed (exit code 0)</summary>\n'
+                            "</task-notification>"
+                        ),
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "user",
+                    "timestamp": "2027-01-01T10:00:10Z",
+                    "message": {
+                        "role": "user",
+                        "content": "<local-command-stdout>\x1b[2mCompacted (ctrl+o to see full summary)\x1b[22m</local-command-stdout>",
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "user",
+                    "timestamp": "2027-01-01T10:00:12Z",
+                    "message": {
+                        "role": "user",
+                        "content": "<local-command-stdout>   </local-command-stdout>",
+                    },
+                }
+            ),
+        ]
+
+        msgs, _, _, _, _, _ = parse_claude_lines(SID_1, lines)
+        self.assertEqual(len(msgs), 3)
+
+        self.assertEqual(msgs[0]["role"], "user")
+        self.assertEqual(msgs[0]["contentMd"], "/ry-data-collector-release")
+
+        self.assertEqual(msgs[1]["role"], "system")
+        self.assertIn("后台任务已完成", msgs[1]["contentMd"])
+        self.assertIn("Start catalog candidate build", msgs[1]["contentMd"])
+        self.assertNotIn("<task-notification>", msgs[1]["contentMd"])
+        self.assertNotIn("/tmp/claude-1000", msgs[1]["contentMd"])
+
+        self.assertEqual(msgs[2]["role"], "system")
+        self.assertEqual(msgs[2]["contentMd"], "Compacted (ctrl+o to see full summary)")
+        self.assertNotIn("\x1b", msgs[2]["contentMd"])
+
+        # ReDoS negative control: very long unclosed <task-notification> finishes in linear time (<0.1s)
+        t0 = time.monotonic()
+        huge_line = json.dumps(
+            {
+                "type": "user",
+                "origin": {"kind": "task-notification"},
+                "message": {"role": "user", "content": "<task-notification>" + ("a" * 50000)},
+            }
+        )
+        huge_msgs, _, _, _, _, _ = parse_claude_lines(SID_1, [huge_line])
+        self.assertLess(time.monotonic() - t0, 0.2)
+        self.assertEqual(len(huge_msgs), 1)
+        self.assertEqual(huge_msgs[0]["role"], "system")
+
+    def test_filters_claude_mem_observer_and_unauthenticated_stub_sessions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            projects = root / "projects"
+            sessions_dir = root / "sessions"
+            proc_root = root / "proc"
+            sessions_dir.mkdir()
+            proc_root.mkdir()
+
+            # 1) Legitimate user session
+            _write_jsonl(
+                projects / "-tmp-real-repo" / f"{SID_1}.jsonl",
+                [
+                    {
+                        "type": "user",
+                        "cwd": "/tmp/real-repo",
+                        "timestamp": "2027-01-01T10:00:00Z",
+                        "message": {"role": "user", "content": "Help fix build"},
+                    },
+                    {
+                        "type": "assistant",
+                        "cwd": "/tmp/real-repo",
+                        "timestamp": "2027-01-01T10:00:05Z",
+                        "message": {"id": "m1", "content": [{"type": "text", "text": "Sure"}]},
+                    },
+                ],
+            )
+            # 2) claude-mem observer directory session (must be filtered out)
+            _write_jsonl(
+                projects / "-home-demo--claude-mem-observer-sessions--208" / f"{SID_2}.jsonl",
+                [
+                    {
+                        "type": "user",
+                        "cwd": "/home/demo/.claude-mem/observer-sessions/-208",
+                        "timestamp": "2027-01-01T11:00:00Z",
+                        "message": {"role": "user", "content": "Condense the tool payload"},
+                    },
+                    {
+                        "type": "assistant",
+                        "cwd": "/home/demo/.claude-mem/observer-sessions/-208",
+                        "timestamp": "2027-01-01T11:00:02Z",
+                        "message": {"id": "m2", "content": [{"type": "text", "text": "Condensed"}]},
+                    },
+                ],
+            )
+            # 3) Unauthenticated 2-step shell stub in arbitrary dir (must be filtered out)
+            _write_jsonl(
+                projects / "-tmp-other-plugin" / f"{SID_3}.jsonl",
+                [
+                    {
+                        "type": "user",
+                        "cwd": "/tmp/other-plugin",
+                        "timestamp": "2027-01-01T12:00:00Z",
+                        "message": {"role": "user", "content": "Automated hook"},
+                    },
+                    {
+                        "type": "assistant",
+                        "cwd": "/tmp/other-plugin",
+                        "timestamp": "2027-01-01T12:00:01Z",
+                        "message": {
+                            "id": "m3",
+                            "content": [{"type": "text", "text": "Not logged in · Please run /login"}],
+                        },
+                    },
+                ],
+            )
+
+            listed = list_active_sessions(
+                limit=20, projects_dir=projects, sessions_dir=sessions_dir, proc_root=proc_root
+            )
+            self.assertEqual([s["sessionId"] for s in listed], [SID_1])
+            self.assertIsNone(
+                get_session_summary(SID_2, projects_dir=projects, sessions_dir=sessions_dir, proc_root=proc_root)
+            )
+            self.assertIsNone(
+                get_session_summary(SID_3, projects_dir=projects, sessions_dir=sessions_dir, proc_root=proc_root)
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
