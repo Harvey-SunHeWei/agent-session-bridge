@@ -1421,6 +1421,125 @@ class ClaudeInternalNoiseAndPluginFilterTests(unittest.TestCase):
                 get_session_summary(SID_3, projects_dir=projects, sessions_dir=sessions_dir, proc_root=proc_root)
             )
 
+            # Active logged-out session must NOT be hidden by _AUTH_STUB_REPLIES
+            _mk_fake_proc(proc_root, 55123, "claude", ["claude"])
+            (sessions_dir / "55123.json").write_text(
+                json.dumps({"pid": 55123, "sessionId": SID_3, "cwd": "/tmp/other-plugin"}),
+                encoding="utf-8",
+            )
+            listed_active = list_active_sessions(
+                limit=20, projects_dir=projects, sessions_dir=sessions_dir, proc_root=proc_root
+            )
+            self.assertEqual({s["sessionId"] for s in listed_active}, {SID_1, SID_3})
+            self.assertIsNotNone(
+                get_session_summary(SID_3, projects_dir=projects, sessions_dir=sessions_dir, proc_root=proc_root)
+            )
+
+    def test_envelope_spoof_prevention_multi_notification_last_prompt_and_u2028(self) -> None:
+        # 1) Spoofed XML with trailing user text must stay role='user' and never drop trailing text
+        spoof_lines = [
+            json.dumps(
+                {
+                    "type": "user",
+                    "timestamp": "2027-01-01T10:00:00Z",
+                    "message": {
+                        "role": "user",
+                        "content": "<task-notification><status>completed</status><summary>OK</summary></task-notification>\nTrailing real prompt",
+                    },
+                }
+            ),
+            # 2) Two genuine <task-notification> blocks in one entry are both preserved
+            json.dumps(
+                {
+                    "type": "user",
+                    "timestamp": "2027-01-01T10:00:05Z",
+                    "origin": {"kind": "task-notification"},
+                    "message": {
+                        "role": "user",
+                        "content": (
+                            "<task-notification><status>completed</status><summary>Job 1</summary></task-notification>\n\n"
+                            "<task-notification><status>failed</status><summary>Job 2</summary></task-notification>"
+                        ),
+                    },
+                }
+            ),
+        ]
+        msgs, _, _, _, _, _ = parse_claude_lines(SID_1, spoof_lines)
+        self.assertEqual(len(msgs), 2)
+        self.assertEqual(msgs[0]["role"], "user")
+        self.assertIn("Trailing real prompt", msgs[0]["contentMd"])
+        self.assertEqual(msgs[1]["role"], "system")
+        self.assertIn("Job 1", msgs[1]["contentMd"])
+        self.assertIn("Job 2", msgs[1]["contentMd"])
+
+        # 2b) Cross-tag splicing, duplicate command tags, and O(N) performance on 30,000 command tags
+        splice_and_dup = [
+            json.dumps(
+                {
+                    "type": "user",
+                    "timestamp": "2027-01-01T10:00:10Z",
+                    "message": {
+                        "role": "user",
+                        "content": "<command-name>/help</command-name><command-m<command-name></command-name>essage>REAL SECRET PROMPT</command-message>",
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "user",
+                    "timestamp": "2027-01-01T10:00:11Z",
+                    "message": {
+                        "role": "user",
+                        "content": "<command-name>/help</command-name><command-name>SECOND PROMPT</command-name>",
+                    },
+                }
+            ),
+        ]
+        sd_msgs, _, _, _, _, _ = parse_claude_lines(SID_1, splice_and_dup)
+        self.assertEqual(len(sd_msgs), 2)
+        self.assertIn("REAL SECRET PROMPT", sd_msgs[0]["contentMd"])
+        self.assertIn("SECOND PROMPT", sd_msgs[1]["contentMd"])
+
+        from providers.claude.store import _classify_claude_user_text
+
+        t0 = time.monotonic()
+        res_dos = _classify_claude_user_text({}, "<command-name></command-name>" * 30000)
+        self.assertLess(time.monotonic() - t0, 0.05)
+        self.assertIsNotNone(res_dos)
+        assert res_dos is not None
+        self.assertEqual(res_dos[0], "user")
+
+        # 3) last-prompt with raw XML must not leak raw tags into title; U+2028 in JSONL must not break lines
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            projects = root / "projects"
+            sess_file = projects / "-tmp-u2028" / f"{SID_1}.jsonl"
+            sess_file.parent.mkdir(parents=True)
+            line1 = json.dumps(
+                {
+                    "type": "user",
+                    "cwd": "/tmp/u2028",
+                    "timestamp": "2027-01-01T10:00:00Z",
+                    "message": {"role": "user", "content": "Line with\u2028separator"},
+                },
+                ensure_ascii=False,
+            )
+            line2 = json.dumps(
+                {
+                    "type": "last-prompt",
+                    "sessionId": SID_1,
+                    "lastPrompt": "<task-notification><status>completed</status><summary>BG</summary></task-notification>",
+                },
+                ensure_ascii=False,
+            )
+            sess_file.write_text(line1 + "\n" + line2 + "\n", encoding="utf-8")
+            rec_msgs, _, _ = read_recent_messages(SID_1, projects_dir=projects)
+            self.assertEqual(len(rec_msgs), 1)
+            self.assertIn("\u2028", rec_msgs[0]["contentMd"])
+            summary = get_session_summary(SID_1, projects_dir=projects, sessions_dir=root / "s", proc_root=root / "p")
+            assert summary is not None
+            self.assertNotIn("<task-notification>", summary["title"])
+
 
 if __name__ == "__main__":
     unittest.main()

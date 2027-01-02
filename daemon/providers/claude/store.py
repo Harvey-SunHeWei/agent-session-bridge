@@ -60,6 +60,14 @@ _AUTH_STUB_REPLIES = frozenset(
 )
 
 
+def _split_jsonl_lines(raw_text: str) -> list[str]:
+    """Split JSONL strictly on '\\n' (matching byte newline counts; never splits on \\u2028/\\u2029)."""
+    if not raw_text:
+        return []
+    body = raw_text[:-1] if raw_text.endswith("\n") else raw_text
+    return [ln.rstrip("\r") for ln in body.split("\n")]
+
+
 def _extract_xml_tag(text: str, tag: str) -> str:
     """Linear-time substring XML tag extractor (ReDoS-free)."""
     open_tok = f"<{tag}>"
@@ -74,46 +82,126 @@ def _extract_xml_tag(text: str, tag: str) -> str:
     return text[val_start:end].strip()
 
 
+def _format_one_task_notification(block: str) -> str:
+    summary = _extract_xml_tag(block, "summary")
+    status_raw = _extract_xml_tag(block, "status").lower()[:32]
+    task_id = _extract_xml_tag(block, "task-id")[:64]
+    status_zh = _TASK_STATUS_ZH.get(status_raw, status_raw)
+    if summary:
+        prefix = f"后台任务{status_zh}" if status_zh else "后台任务通知"
+        return f"{prefix}：{summary}"
+    if task_id:
+        prefix = f"后台任务{status_zh}" if status_zh else "后台任务通知"
+        return f"{prefix} ({task_id})"
+    return "后台任务状态已更新"
+
+
+def _parse_full_task_notifications(stripped: str) -> list[str] | None:
+    """Parse one or more complete <task-notification>...</task-notification> envelopes with no trailing text."""
+    open_tok = "<task-notification>"
+    close_tok = "</task-notification>"
+    pos = 0
+    n = len(stripped)
+    formatted: list[str] = []
+    while pos < n:
+        while pos < n and stripped[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        if not stripped.startswith(open_tok, pos):
+            return None
+        val_start = pos + len(open_tok)
+        end = stripped.find(close_tok, val_start)
+        if end == -1:
+            return None
+        formatted.append(_format_one_task_notification(stripped[val_start:end]))
+        pos = end + len(close_tok)
+    return formatted if formatted else None
+
+
+def _parse_command_envelope(stripped: str) -> dict[str, str] | None:
+    """Single-pass O(N) cursor parser for <command-name/message/args> envelopes.
+
+    Allows only whitespace between recognized tags, rejects duplicate tags, and fails closed
+    on any trailing/unrecognized text (zero string re-concatenation, zero splicing).
+    """
+    allowed_tags = ("command-name", "command-message", "command-args")
+    pos = 0
+    n = len(stripped)
+    values: dict[str, str] = {}
+    while pos < n:
+        while pos < n and stripped[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        matched_tag: str | None = None
+        for tag in allowed_tags:
+            open_tok = f"<{tag}>"
+            if stripped.startswith(open_tok, pos):
+                matched_tag = tag
+                break
+        if matched_tag is None or matched_tag in values:
+            return None
+        val_start = pos + len(matched_tag) + 2
+        close_tok = f"</{matched_tag}>"
+        end = stripped.find(close_tok, val_start)
+        if end == -1:
+            return None
+        values[matched_tag] = stripped[val_start:end].strip()
+        pos = end + len(close_tok)
+    return values if values else None
+
+
 def _classify_claude_user_text(
     entry: dict[str, Any], raw_text: str
 ) -> tuple[str, str] | None:
-    """Normalize Claude internal XML user entries into clean `(role, text)` or `None`."""
-    stripped = raw_text.lstrip()
+    """Normalize Claude internal XML user entries into clean `(role, text)` or `None`.
+
+    Enforces strict full-envelope matching so real user prompt text trailing a spoofed/pasted XML
+    snippet is never silently dropped or promoted to role='system'.
+    """
+    stripped = raw_text.strip()
     if not stripped:
         return None
 
     origin = entry.get("origin")
     origin_kind = str(origin.get("kind") or "") if isinstance(origin, dict) else ""
+    has_task_origin = origin_kind == "task-notification"
 
-    if origin_kind == "task-notification" or stripped.startswith("<task-notification>"):
-        summary = _extract_xml_tag(stripped, "summary")
-        status_raw = _extract_xml_tag(stripped, "status").lower()
-        task_id = _extract_xml_tag(stripped, "task-id")
-        status_zh = _TASK_STATUS_ZH.get(status_raw, status_raw)
-        if summary:
-            prefix = f"后台任务{status_zh}" if status_zh else "后台任务通知"
-            return "system", f"{prefix}：{summary}"
-        if task_id:
-            prefix = f"后台任务{status_zh}" if status_zh else "后台任务通知"
-            return "system", f"{prefix} ({task_id})"
-        return "system", "后台任务状态已更新"
+    if has_task_origin or stripped.startswith("<task-notification>"):
+        blocks = _parse_full_task_notifications(stripped)
+        if blocks is not None:
+            return "system", "\n".join(blocks)
+        if has_task_origin:
+            # Genuine Claude-origin notification with truncated/unclosed XML
+            return "system", _format_one_task_notification(stripped)
+        return "user", raw_text
 
     if stripped.startswith(("<command-name>", "<command-message>")):
-        cmd_name = _extract_xml_tag(stripped, "command-name")
-        cmd_msg = _extract_xml_tag(stripped, "command-message")
-        cmd_args = _extract_xml_tag(stripped, "command-args")
-        label = cmd_name or (f"/{cmd_msg}" if cmd_msg and not cmd_msg.startswith("/") else cmd_msg)
-        if label:
-            return "user", f"{label} {cmd_args}".strip() if cmd_args else label
-        return None
-
-    if stripped.startswith("<local-command-stdout>"):
-        inner = _extract_xml_tag(stripped, "local-command-stdout")
-        cleaned = _ANSI_CSI_RE.sub("", inner)
-        lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
-        if not lines:
+        cmd_fields = _parse_command_envelope(stripped)
+        if cmd_fields is not None:
+            cmd_name = cmd_fields.get("command-name", "")
+            cmd_msg = cmd_fields.get("command-message", "")
+            cmd_args = cmd_fields.get("command-args", "")
+            label = cmd_name or (
+                f"/{cmd_msg}" if cmd_msg and not cmd_msg.startswith("/") else cmd_msg
+            )
+            if label:
+                return "user", f"{label} {cmd_args}".strip() if cmd_args else label
             return None
-        return "system", "\n".join(lines)
+        return "user", raw_text
+
+    if stripped.startswith("<local-command-stdout>") and stripped.endswith("</local-command-stdout>"):
+        open_len = len("<local-command-stdout>")
+        close_pos = stripped.find("</local-command-stdout>", open_len)
+        if close_pos == len(stripped) - len("</local-command-stdout>"):
+            inner = stripped[open_len:close_pos].strip()
+            cleaned = _ANSI_CSI_RE.sub("", inner)
+            lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+            if not lines:
+                return None
+            return "system", "\n".join(lines)
+        return "user", raw_text
 
     return "user", raw_text
 
@@ -121,16 +209,26 @@ def _classify_claude_user_text(
 def _is_internal_plugin_project(proj_dir_name: str = "", raw_cwd: str = "") -> bool:
     """Return True if a Claude project dir or cwd belongs to background plugin observers."""
     name_low = proj_dir_name.lower()
-    if "--claude-mem-" in name_low or name_low.endswith("--claude-mem") or "--claude-plugins-" in name_low:
+    if (
+        "--claude-mem-" in name_low
+        or name_low.endswith("--claude-mem")
+        or "--claude-plugins-" in name_low
+        or name_low.endswith("--claude-plugins")
+    ):
         return True
     cwd_norm = raw_cwd.replace("\\", "/").lower()
-    if "/.claude-mem/" in cwd_norm or cwd_norm.endswith("/.claude-mem") or "/.claude/plugins/" in cwd_norm:
+    if (
+        "/.claude-mem/" in cwd_norm
+        or cwd_norm.endswith("/.claude-mem")
+        or "/.claude/plugins/" in cwd_norm
+        or cwd_norm.endswith("/.claude/plugins")
+    ):
         return True
     return False
 
 _summary_cache_lock = threading.Lock()
-# key: (resolved_path_str, inode, size, mtime_ns) -> parsed raw summary dict or None
-_summary_cache: dict[tuple[str, int, int, int], dict[str, Any] | None] = {}
+# key: (resolved_path_str, inode, size, mtime_ns, allow_auth_stub) -> parsed raw summary dict or None
+_summary_cache: dict[tuple[str, int, int, int, bool], dict[str, Any] | None] = {}
 
 
 def validate_session_id(native_id: str) -> str:
@@ -168,8 +266,8 @@ def normalize_timestamp(raw: Any, fallback_mtime: float | None = None) -> str:
 
 
 def _open_regular_nofollow(path: Path) -> tuple[int, os.stat_result]:
-    """Open a regular file without following symlinks on the final component."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    """Open a regular file without following symlinks and without blocking on FIFOs."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(str(path), flags)
     try:
         st = os.fstat(fd)
@@ -729,8 +827,6 @@ def parse_claude_lines(
         sim_next_step = initial_next_step
         sim_asst_step: int | None = None
         sim_asst_msg_id = ""
-        sim_asst_pos: int | None = None
-        sim_asst_has_tools = False
 
         for i, (abs_idx, entry) in enumerate(parsed_entries):
             etype = str(entry.get("type") or "")
@@ -746,24 +842,18 @@ def parse_claude_lines(
                     step_seq.append(step_idx)
                     sim_asst_step = None
                     sim_asst_msg_id = ""
-                    sim_asst_pos = None
-                    sim_asst_has_tools = False
             elif etype == "assistant":
                 msg_id, asst_text, tool_uses = _extract_assistant_blocks(entry)
                 if not asst_text and not tool_uses:
                     continue
                 if msg_id and sim_asst_step is not None and msg_id == sim_asst_msg_id:
-                    if tool_uses:
-                        sim_asst_has_tools = True
-                else:
-                    step_idx = abs_idx if base_line_index is not None else sim_next_step
-                    sim_next_step += 1
-                    first_pos_by_step[step_idx] = i
-                    step_seq.append(step_idx)
-                    sim_asst_step = step_idx
-                    sim_asst_msg_id = msg_id
-                    sim_asst_pos = i
-                    sim_asst_has_tools = bool(tool_uses)
+                    continue
+                step_idx = abs_idx if base_line_index is not None else sim_next_step
+                sim_next_step += 1
+                first_pos_by_step[step_idx] = i
+                step_seq.append(step_idx)
+                sim_asst_step = step_idx
+                sim_asst_msg_id = msg_id
 
         if not step_seq:
             return [], None, 0, -1, "", []
@@ -771,14 +861,6 @@ def parse_claude_lines(
         keep_steps = step_seq[-tail_limit:]
         start_step = keep_steps[0]
         start_pos = first_pos_by_step[start_step]
-        if (
-            sim_asst_pos is not None
-            and (sim_asst_has_tools or sim_asst_msg_id)
-            and sim_asst_pos < start_pos
-        ):
-            start_pos = sim_asst_pos
-            assert sim_asst_step is not None
-            start_step = sim_asst_step
         initial_next_step = start_step
 
     by_step: dict[int, dict[str, Any]] = {}
@@ -952,7 +1034,9 @@ def parse_claude_lines(
     )
 
 
-def _inspect_session_file(path: Path, native_id: str) -> dict[str, Any] | None:
+def _inspect_session_file(
+    path: Path, native_id: str, *, allow_auth_stub: bool = False
+) -> dict[str, Any] | None:
     """Parse lightweight session metadata for summary listing; returns None for sidechains/empty/plugin noise."""
     if _is_internal_plugin_project(path.parent.name):
         return None
@@ -962,7 +1046,7 @@ def _inspect_session_file(path: Path, native_id: str) -> dict[str, Any] | None:
         size = st.st_size
         if size <= 0:
             return None
-        cache_key = (str(path), st.st_ino, size, st.st_mtime_ns)
+        cache_key = (str(path), st.st_ino, size, st.st_mtime_ns, allow_auth_stub)
         with _summary_cache_lock:
             if cache_key in _summary_cache:
                 cached = _summary_cache[cache_key]
@@ -1007,11 +1091,10 @@ def _inspect_session_file(path: Path, native_id: str) -> dict[str, Any] | None:
     last_asst_text_raw = ""
     has_any_tool_use = False
     latest_ts_raw: Any = None
-    saw_any_sidechain_msg = False
     visible_step_count = 0
     last_asst_msg_id = ""
 
-    for raw_line in raw_text.splitlines():
+    for raw_line in _split_jsonl_lines(raw_text):
         line = raw_line.strip()
         if not line:
             continue
@@ -1024,8 +1107,6 @@ def _inspect_session_file(path: Path, native_id: str) -> dict[str, Any] | None:
 
         etype = str(obj.get("type") or "")
         if obj.get("isSidechain") is True:
-            if etype in ("user", "assistant"):
-                saw_any_sidechain_msg = True
             continue
 
         cwd_val = obj.get("cwd")
@@ -1045,7 +1126,9 @@ def _inspect_session_file(path: Path, native_id: str) -> dict[str, Any] | None:
         if etype == "last-prompt":
             lp = str(obj.get("lastPrompt") or "").strip()
             if lp:
-                latest_last_prompt = lp
+                lp_cls = _classify_claude_user_text({}, lp)
+                if lp_cls is not None and lp_cls[0] == "user" and lp_cls[1].strip():
+                    latest_last_prompt = lp_cls[1].strip()
             continue
 
         if etype == "user":
@@ -1084,19 +1167,18 @@ def _inspect_session_file(path: Path, native_id: str) -> dict[str, Any] | None:
                 last_preview_raw = f"[工具: {', '.join(names)}]"
             continue
 
-    # Filter out plugin observer directories, unauthenticated shell stubs, sidechain-only, and empty files
+    # Filter out plugin observer directories, unauthenticated shell stubs (unless active/opted-in), and empty files
     result: dict[str, Any] | None
     if visible_step_count <= 0:
         result = None
     elif _is_internal_plugin_project(path.parent.name, raw_cwd):
         result = None
     elif (
-        visible_step_count <= 2
+        not allow_auth_stub
+        and visible_step_count <= 2
         and not has_any_tool_use
         and last_asst_text_raw.strip().lower() in _AUTH_STUB_REPLIES
     ):
-        result = None
-    elif saw_any_sidechain_msg and not first_user_text and visible_step_count == 0:
         result = None
     else:
         raw_title = (
@@ -1215,7 +1297,9 @@ def list_active_sessions(
     inspected_regular = 0
 
     for _, sid, fpath in priority_cands:
-        summary = _inspect_session_file(fpath, sid)
+        summary = _inspect_session_file(
+            fpath, sid, allow_auth_stub=(sid in active_pids)
+        )
         if summary is not None:
             if sid in active_pids:
                 summary["runState"] = "running"
@@ -1268,11 +1352,15 @@ def get_session_summary(
     if path is None:
         return None
 
-    summary = _inspect_session_file(path, sid)
+    is_active = (
+        find_active_claude_pid(sid, sessions_dir=sessions_dir, proc_root=proc_root)
+        is not None
+    )
+    summary = _inspect_session_file(path, sid, allow_auth_stub=is_active)
     if summary is None:
         return None
 
-    if find_active_claude_pid(sid, sessions_dir=sessions_dir, proc_root=proc_root) is not None:
+    if is_active:
         summary["runState"] = "running"
     return summary
 
@@ -1302,7 +1390,7 @@ def read_recent_messages(
                 prefix_lines = _count_newlines_before(fh, start)
             fh.seek(start)
             raw_bytes = fh.read()
-    except FileNotFoundError:
+    except (FileNotFoundError, OSError, ValueError):
         return [], TranscriptTailState(), -1
     finally:
         if fd is not None:
@@ -1317,7 +1405,7 @@ def read_recent_messages(
 
     complete_bytes = raw_bytes[: last_nl + 1]
     consumed_offset = start + len(complete_bytes)
-    lines = complete_bytes.decode("utf-8", errors="replace").splitlines()
+    lines = _split_jsonl_lines(complete_bytes.decode("utf-8", errors="replace"))
     base_line: int | None = None
     if start > 0 and lines:
         lines = lines[1:]
@@ -1390,7 +1478,7 @@ def read_incremental_messages(
                     prefix_lines = _count_newlines_before(fh, read_start)
                 fh.seek(read_start)
                 raw_bytes = fh.read(MAX_INCREMENTAL_READ_BYTES)
-    except FileNotFoundError:
+    except (FileNotFoundError, OSError, ValueError):
         return [], TranscriptTailState(), -1
     finally:
         if fd is not None:
@@ -1408,7 +1496,7 @@ def read_incremental_messages(
 
     complete_bytes = raw_bytes[: last_nl + 1]
     consumed_offset = read_start + len(complete_bytes)
-    lines = complete_bytes.decode("utf-8", errors="replace").splitlines()
+    lines = _split_jsonl_lines(complete_bytes.decode("utf-8", errors="replace"))
     skipped_gap = read_start > prev_state.offset
     if skipped_gap and lines:
         lines = lines[1:]

@@ -636,6 +636,14 @@ print(json.dumps({"type": "result", "subtype": "error", "is_error": True, "error
         self.assertFalse(ok_mode)
         self.assertIn("不允许", msg_mode)
 
+    def test_cursor_extract_user_text_linear_time_redos_guard(self) -> None:
+        from providers.cursor.store import _extract_user_text
+
+        t0 = time.monotonic()
+        _extract_user_text("<user_query>" + " " * 10000)
+        self.assertLess(time.monotonic() - t0, 0.1)
+        self.assertEqual(_extract_user_text("<user_query>\n  hello \n</user_query>"), "hello")
+
 
 if __name__ == "__main__":
     unittest.main()

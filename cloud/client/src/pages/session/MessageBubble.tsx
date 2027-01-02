@@ -496,10 +496,24 @@ const MessageBubble: React.FC<MessageBubbleProps> = ({ message }) => {
   }
 
   if (message.role === 'system') {
+    const isMultilineOrLong =
+      message.contentMd.includes('\n') || message.contentMd.length > 80;
     return (
       <div className="flex min-w-0 justify-center">
-        <div className="max-w-[92%] rounded-full border border-border/70 bg-secondary/70 px-3.5 py-1 text-[11px] text-muted-foreground">
-          <p className="whitespace-pre-wrap break-words text-center">{message.contentMd}</p>
+        <div
+          className={`max-w-[92%] border border-border/70 bg-secondary/70 text-[11px] text-muted-foreground ${
+            isMultilineOrLong
+              ? 'rounded-2xl px-3.5 py-2 leading-relaxed'
+              : 'rounded-full px-3.5 py-1'
+          }`}
+        >
+          <p
+            className={`whitespace-pre-wrap break-words ${
+              isMultilineOrLong ? 'text-left' : 'text-center'
+            }`}
+          >
+            {message.contentMd}
+          </p>
         </div>
       </div>
     );

@@ -687,26 +687,30 @@ export class BridgeService {
     const now = new Date();
     const nowMs = now.getTime();
     const busyPromptSessions = new Set<string>();
+    const expiredBusyPromptSessions = new Set<string>();
     const pendingPromptSessions = new Set<string>();
 
     for (const row of activeRows) {
       if (row.cmdType !== 'send_prompt') {
         continue;
       }
-      if (
-        (row.status === 'claimed' || row.status === 'running') &&
-        !this.isCommandExpired(row, nowMs)
-      ) {
-        busyPromptSessions.add(row.sessionId);
+      if (row.status === 'claimed' || row.status === 'running') {
+        if (!this.isCommandExpired(row, nowMs)) {
+          busyPromptSessions.add(row.sessionId);
+        } else {
+          expiredBusyPromptSessions.add(row.sessionId);
+        }
       } else if (row.status === 'pending') {
         pendingPromptSessions.add(row.sessionId);
       }
     }
 
-    // 对刚解除阻塞的会话给予 PENDING_COMMAND_TTL_MS 宽限，防止排队 >90s 的 pending 指令在上一轮结束瞬间被误杀
-    const recentlyUnblockedSessions = new Set<string>();
+    // 对刚解除阻塞的会话（含本轮刚超时清理的前序 send_prompt）给予 PENDING_COMMAND_TTL_MS 宽限，
+    // 防止排队 >90s 的 pending 指令在上一轮结束或超时瞬间被误杀
+    const recentlyUnblockedSessions = new Set<string>(expiredBusyPromptSessions);
     const unblockedCheckList = Array.from(pendingPromptSessions).filter(
-      (sid: string) => !busyPromptSessions.has(sid),
+      (sid: string) =>
+        !busyPromptSessions.has(sid) && !expiredBusyPromptSessions.has(sid),
     );
     if (unblockedCheckList.length > 0) {
       const graceCutoff = new Date(nowMs - PENDING_COMMAND_TTL_MS);
@@ -727,7 +731,6 @@ export class BridgeService {
     }
 
     const expiredByStatus = new Map<CommandStatus, string[]>();
-    const expiredBusyPromptSessions = new Set<string>();
     for (const row of activeRows) {
       if (!this.isCommandExpired(row, nowMs, busyPromptSessions, recentlyUnblockedSessions)) {
         continue;
@@ -736,9 +739,6 @@ export class BridgeService {
       const bucket = expiredByStatus.get(st) ?? [];
       bucket.push(row.id);
       expiredByStatus.set(st, bucket);
-      if (row.cmdType === 'send_prompt' && (st === 'claimed' || st === 'running')) {
-        expiredBusyPromptSessions.add(row.sessionId);
-      }
     }
 
     let totalExpired = 0;
@@ -1031,41 +1031,47 @@ export class BridgeService {
 
     await this.expireStaleCommands({ sessionId: session.sessionId });
 
-    const activePrompts: CommandRow[] = await this.db
-      .select()
-      .from(bridgeCommands)
-      .where(
-        and(
-          eq(bridgeCommands.sessionId, session.sessionId),
-          eq(bridgeCommands.cmdType, 'send_prompt'),
-          inArray(bridgeCommands.status, ACTIVE_COMMAND_STATUSES),
-        ),
-      )
-      .limit(MAX_ACTIVE_PROMPTS_PER_SESSION);
-
-    if (activePrompts.length >= MAX_ACTIVE_PROMPTS_PER_SESSION) {
-      throw new ConflictException('当前会话排队指令过多，请等待已发送指令完成');
-    }
-
     const mode: ExecMode =
       dto.mode ?? capabilities?.supportedModes?.[0] ?? 'accept-edits';
     const agentType = this.resolveSessionAgentType(session);
-    const inserted: CommandRow[] = await this.db
-      .insert(bridgeCommands)
-      .values({
-        hostId: session.hostId,
-        sessionId: session.sessionId,
-        agentType,
-        cmdType: 'send_prompt',
-        payloadJson: { text: trimmed, mode },
-        status: 'pending',
-      })
-      .returning();
+    const insertedRow: CommandRow = await this.db.transaction(async (tx) => {
+      await tx.execute(
+        sql`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext(${session.sessionId}))`,
+      );
+      const activePrompts: CommandRow[] = await tx
+        .select()
+        .from(bridgeCommands)
+        .where(
+          and(
+            eq(bridgeCommands.sessionId, session.sessionId),
+            eq(bridgeCommands.cmdType, 'send_prompt'),
+            inArray(bridgeCommands.status, ACTIVE_COMMAND_STATUSES),
+          ),
+        )
+        .limit(MAX_ACTIVE_PROMPTS_PER_SESSION);
+
+      if (activePrompts.length >= MAX_ACTIVE_PROMPTS_PER_SESSION) {
+        throw new ConflictException('当前会话排队指令过多，请等待已发送指令完成');
+      }
+
+      const rows: CommandRow[] = await tx
+        .insert(bridgeCommands)
+        .values({
+          hostId: session.hostId,
+          sessionId: session.sessionId,
+          agentType,
+          cmdType: 'send_prompt',
+          payloadJson: { text: trimmed, mode },
+          status: 'pending',
+        })
+        .returning();
+      return rows[0];
+    });
 
     this.logger.log(
       `Enqueued send_prompt for session=${session.sessionId} agent=${agentType} mode=${mode}`,
     );
-    return { command: this.mapCommand(inserted[0]) };
+    return { command: this.mapCommand(insertedRow) };
   }
 
   async enqueueCancel(sessionId: string): Promise<CommandEnqueuedResponse> {
@@ -1303,11 +1309,19 @@ export class BridgeService {
       existing.payloadJson && typeof existing.payloadJson === 'object'
         ? (existing.payloadJson as CommandPayload)
         : {};
+    const supportedModes =
+      capabilities && capabilities.supportedModes.length > 0
+        ? capabilities.supportedModes
+        : null;
+    const rawFallbackMode: ExecMode =
+      typeof prevPayload.mode === 'string' && isExecMode(prevPayload.mode)
+        ? prevPayload.mode
+        : supportedModes?.[0] ?? 'accept-edits';
     const nextMode: ExecMode =
       dto.mode ??
-      (typeof prevPayload.mode === 'string' && isExecMode(prevPayload.mode)
-        ? prevPayload.mode
-        : capabilities?.supportedModes?.[0] ?? 'accept-edits');
+      (supportedModes && !supportedModes.includes(rawFallbackMode)
+        ? supportedModes[0]
+        : rawFallbackMode);
 
     const now = new Date();
     const updated: CommandRow[] = await this.db

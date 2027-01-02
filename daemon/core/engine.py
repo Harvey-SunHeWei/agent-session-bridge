@@ -108,8 +108,8 @@ def load_env_file(path: Path, strict_permissions: bool = True) -> dict[str, str]
         raise
 
     parsed: dict[str, str] = {}
-    for raw_line in content.splitlines():
-        line = raw_line.strip()
+    for raw_line in content.split("\n"):
+        line = raw_line.rstrip("\r").strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, val = line.split("=", 1)
@@ -616,7 +616,7 @@ class SessionBridgeDaemon:
                     and self.notifier.is_session_allowed(sk)
                 ):
                     try:
-                        recent_msgs, _, _ = self.registry.read_recent_messages(sk, limit=2)
+                        recent_msgs, _, _ = self.registry.read_recent_messages(sk, limit=6)
                         for m in reversed(recent_msgs):
                             if m.get("role") == "assistant" and str(m.get("contentMd") or "").strip():
                                 tail = extract_closing_prose_tail(str(m["contentMd"]))

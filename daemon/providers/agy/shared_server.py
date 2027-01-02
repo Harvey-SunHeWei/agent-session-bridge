@@ -45,10 +45,14 @@ _ANSI_RE = re.compile(
 _CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _SERVER_PID_RE = re.compile(r"(?m)^PID:\s*(\d+)\s*$")
 _SERVER_STATUS_RE = re.compile(r"(?m)^Status:\s*(\S+)\s*$")
-_NUMBERED_CHECKBOX_RE = re.compile(r"^(\s*)(>)?\s*(\d+)\.\s+\[([ xX✓])\]\s+(.+?)\s*$")
-_DIFF_CHECKBOX_RE = re.compile(r"^(\s*)(>)?\s*(?:(\d+)\.\s+)?\[([ xX✓])\]\s+(.+?)\s*$")
-_NUMBERED_OPT_RE = re.compile(r"^(\s*)(>)?\s*(\d+)\.\s+(.+?)\s*$")
-_UNNUMBERED_CURSOR_RE = re.compile(r"^(\s*)>\s+(.+?)\s*$")
+_NUMBERED_CHECKBOX_RE = re.compile(
+    r"^([ \t]*)(?:(>)[ \t]*)?(\d+)\.[ \t]+\[([ xX✓])\][ \t]+(.+?)[ \t]*$"
+)
+_DIFF_CHECKBOX_RE = re.compile(
+    r"^([ \t]*)(?:(>)[ \t]*)?(?:(\d+)\.[ \t]+)?\[([ xX✓])\][ \t]+(.+?)[ \t]*$"
+)
+_NUMBERED_OPT_RE = re.compile(r"^([ \t]*)(?:(>)[ \t]*)?(\d+)\.[ \t]+(.+?)[ \t]*$")
+_UNNUMBERED_CURSOR_RE = re.compile(r"^([ \t]*)>[ \t]+(.+?)[ \t]*$")
 _QUESTION_PROGRESS_RE = re.compile(r"(?:Question\s+)?(\d+)/(\d+)\s*:\s*(.+)")
 _TRUST_PROMPT_MARKER = "Do you trust the contents of this project?"
 _NAV_HINT_MARKERS = (
@@ -160,7 +164,7 @@ def _read_server_pid_from_json(
     server_json: Path = CLI_SERVER_JSON, proc_root: Path = Path("/proc")
 ) -> int | None:
     """Read shared agy server PID from cli-server.json in ~0.1ms without forking a 200MB Go binary."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd: int | None = None
     try:
         fd = os.open(str(server_json), flags)
@@ -421,7 +425,7 @@ def parse_tui_interaction(
     multi-line Chinese labels parse accurately while remaining strictly fail-closed on ambiguity.
     """
     text = strip_ansi(raw_pty_bytes)
-    lines = [line.rstrip() for line in text.splitlines()]
+    lines = [line.rstrip()[:2048] for line in text.splitlines()]
 
     # Anchor navigation hint strictly within the bottom-most non-empty lines so
     # earlier tool stdout scrollback containing fake menu text cannot spoof a prompt.

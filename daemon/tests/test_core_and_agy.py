@@ -2989,6 +2989,108 @@ class MediaPreviewTests(unittest.TestCase):
                 roots = allowed_media_roots_for_session(f"codex:{VALID_SID}", local_workspace=overbroad)
                 self.assertNotIn(Path(overbroad).resolve(), roots)
 
+    def test_media_non_media_links_do_not_starve_cap_and_timeout_not_cached(self) -> None:
+        import subprocess as _sp
+        from core.media import _media_cache
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            ws.mkdir()
+            links = "\n".join(f"[f{i}.py](file://{ws}/f{i}.py#L10)" for i in range(15))
+            img = ws / "chart.png"
+            vid = ws / "clip.mp4"
+            md = f"{links}\n`file://{img}`\nvideo: {vid}"
+            refs = extract_candidate_media_refs(md)
+            self.assertEqual(len(refs), 2)
+            self.assertTrue(any("chart.png" in r for r in refs))
+            self.assertTrue(any("clip.mp4" in r for r in refs))
+
+            # Transient ffmpeg TimeoutExpired must NOT poison _media_cache with []
+            vid.write_bytes(b"\x00\x00\x00\x18ftypisom" + b"\x00" * 40)
+            _media_cache.clear()
+            with (
+                mock.patch("core.media.shutil.which", return_value="/usr/bin/ffmpeg"),
+                mock.patch("core.media._probe_video_duration_sec", return_value=(10.0, False)),
+                mock.patch("core.media.subprocess.run", side_effect=_sp.TimeoutExpired("ffmpeg", 5.0)),
+            ):
+                res = extract_media_previews(f"video: {vid}", [ws], budget_sec=8.0)
+                self.assertEqual(res, [])
+            self.assertNotIn(
+                (str(vid.resolve()), vid.stat().st_ino, vid.stat().st_mtime_ns, vid.stat().st_size),
+                _media_cache,
+            )
+
+            # Transient ffprobe TimeoutExpired must NOT permanently cache a 1-frame fallback
+            fake_jpeg = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+            with (
+                mock.patch("core.media.shutil.which", return_value="/usr/bin/ffmpeg"),
+                mock.patch("core.media._probe_video_duration_sec", return_value=(None, True)),
+                mock.patch(
+                    "core.media.subprocess.run",
+                    return_value=mock.MagicMock(returncode=0, stdout=fake_jpeg),
+                ),
+            ):
+                res2 = extract_media_previews(f"video: {vid}", [ws], budget_sec=8.0)
+                self.assertEqual(len(res2), 1)
+            self.assertNotIn(
+                (str(vid.resolve()), vid.stat().st_ino, vid.stat().st_mtime_ns, vid.stat().st_size),
+                _media_cache,
+            )
+
+    def test_redos_linear_time_agy_extract_and_tui_regexes_and_redactor_headers_and_fifo(self) -> None:
+        from providers.agy.shared_server import _DIFF_CHECKBOX_RE, _NUMBERED_CHECKBOX_RE, _NUMBERED_OPT_RE
+
+        # 1) Linear-time unclosed <USER_REQUEST> (no O(N^3) ReDoS)
+        t0 = time.monotonic()
+        extract_user_text("<USER_REQUEST>" + " " * 10000)
+        self.assertLess(time.monotonic() - t0, 0.1)
+
+        # 2) Linear-time TUI regexes on whitespace-padded line (no O(N^2) ReDoS)
+        t1 = time.monotonic()
+        bad_line = " " * 10000 + "x"
+        for rx in (_DIFF_CHECKBOX_RE, _NUMBERED_CHECKBOX_RE, _NUMBERED_OPT_RE):
+            self.assertIsNone(rx.match(bad_line))
+        self.assertLess(time.monotonic() - t1, 0.1)
+
+        # 3) Redactor catches hyphenated headers and sk_live_/npm_/pypi- prefixes
+        raw = (
+            "curl -H 'x-api-key: my_anthropic_proxy_secret_12345' https://api.example.com\n"
+            "X-API-Key: supersecretvalue123456\n"
+            "private-key: my_raw_private_key_12345\n"
+            "stripe=sk_live_51NxYz1234567890abcdef npm=npm_1234567890abcdef1234567890 pypi=pypi-1234567890abcdef1234567890\n"
+        )
+        cleaned, _ = redact_text(raw)
+        for leak in (
+            "my_anthropic_proxy_secret_12345",
+            "supersecretvalue123456",
+            "my_raw_private_key_12345",
+            "sk_live_51NxYz1234567890abcdef",
+            "npm_1234567890abcdef1234567890",
+            "pypi-1234567890abcdef1234567890",
+        ):
+            self.assertNotIn(leak, cleaned)
+
+        # 4) agy store rejects FIFO without hanging (O_NONBLOCK + S_ISREG)
+        with tempfile.TemporaryDirectory() as td:
+            brain = Path(td)
+            tpath = brain / VALID_SID / ".system_generated" / "logs" / "transcript.jsonl"
+            tpath.parent.mkdir(parents=True)
+            os.mkfifo(tpath)
+            t2 = time.monotonic()
+            msgs, _, max_step = read_recent_messages(VALID_SID, brain_dir=brain)
+            self.assertLess(time.monotonic() - t2, 1.0)
+            self.assertEqual(msgs, [])
+            self.assertEqual(max_step, -1)
+
+        # 5) ProviderRegistry.collect_health redacts personal home path in exception detail
+        class _BoomProvider(_StubProvider):
+            def health(self) -> ProviderHealth:
+                raise OSError(f"cannot open {Path.home()}/secret/token.json")
+
+        reg = ProviderRegistry([_BoomProvider("agy")])
+        health = reg.collect_health()
+        self.assertNotIn(str(Path.home()), health["agy"]["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

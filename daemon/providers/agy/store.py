@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import os
 import re
 import sqlite3
+import stat
 import threading
 import time
 import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from core.redactor import (
     MAX_CONTENT_CHARS,
@@ -30,7 +32,6 @@ _SESSION_UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
     re.IGNORECASE,
 )
-_USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>")
 _GO_TS_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})?$"
 )
@@ -97,10 +98,35 @@ def parse_workspace_uris(raw: str | None) -> str:
 
 
 def extract_user_text(raw_content: str) -> str:
-    m = _USER_REQ_RE.search(raw_content)
-    if m:
-        return m.group(1).strip()
+    """Linear-time extraction of <USER_REQUEST>...</USER_REQUEST> (ReDoS-free)."""
+    open_tok = "<USER_REQUEST>"
+    close_tok = "</USER_REQUEST>"
+    start = raw_content.find(open_tok)
+    if start != -1:
+        val_start = start + len(open_tok)
+        end = raw_content.find(close_tok, val_start)
+        if end != -1:
+            return raw_content[val_start:end].strip()
     return raw_content.strip()
+
+
+@contextlib.contextmanager
+def _open_ro_regular(path: Path) -> Iterator[tuple[Any, os.stat_result]]:
+    """Open regular file with O_NOFOLLOW | O_NONBLOCK to prevent symlink TOCTOU and FIFO blocking."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Transcript path is not a regular file: {path}")
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    with os.fdopen(fd, "rb") as fh:
+        yield fh, st
 
 
 def summarize_tool_call(tc: dict[str, Any], initial_status: str = "done") -> dict[str, Any]:
@@ -393,8 +419,7 @@ def read_pending_ask_question(
     """Return structured ask_question definitions if the latest unanswered tool call is ask_question."""
     try:
         path = transcript_path_for(session_id, brain_dir=brain_dir)
-        with path.open("rb") as f:
-            st = os.fstat(f.fileno())
+        with _open_ro_regular(path) as (f, st):
             start = max(0, st.st_size - max_tail_bytes)
             f.seek(start)
             raw = f.read()
@@ -700,13 +725,12 @@ def read_recent_messages(
     safe_limit = max(1, min(int(limit), 60))
     path = transcript_path_for(session_id, brain_dir=brain_dir)
     try:
-        with path.open("rb") as f:
-            st = os.fstat(f.fileno())
+        with _open_ro_regular(path) as (f, st):
             size = st.st_size
             start = max(0, size - max_tail_bytes)
             f.seek(start)
             raw_bytes = f.read()
-    except FileNotFoundError:
+    except (FileNotFoundError, OSError, ValueError):
         return [], TranscriptTailState(), -1
 
     # Align consumed offset strictly to the last complete newline so half-written lines wait for next tick
@@ -743,8 +767,7 @@ def read_incremental_messages(
     path = transcript_path_for(session_id, brain_dir=brain_dir)
     need_reset = False
     try:
-        with path.open("rb") as f:
-            st = os.fstat(f.fileno())
+        with _open_ro_regular(path) as (f, st):
             size = st.st_size
 
             # Detect file compaction/truncation or atomic rename replacement
@@ -758,7 +781,7 @@ def read_incremental_messages(
                     read_start = size - MAX_INCREMENTAL_READ_BYTES
                 f.seek(read_start)
                 raw_bytes = f.read(MAX_INCREMENTAL_READ_BYTES)
-    except FileNotFoundError:
+    except (FileNotFoundError, OSError, ValueError):
         return [], TranscriptTailState(), -1
 
     if need_reset:

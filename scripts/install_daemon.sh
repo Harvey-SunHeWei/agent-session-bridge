@@ -78,10 +78,14 @@ if [[ "${OS_NAME}" == "Darwin" ]]; then
   TMP_PLIST="$(mktemp "${LAUNCH_DIR}/.plist.tmp.XXXXXX")"
   python3 - "${PLIST_TPL}" "${TMP_PLIST}" "${DAEMON_DIR}" <<'PY'
 import sys
+import xml.sax.saxutils as saxutils
 from pathlib import Path
 tpl_path, out_path, daemon_dir = sys.argv[1:4]
+if any(ord(ch) < 32 or ord(ch) == 127 for ch in daemon_dir):
+    raise SystemExit(f"Error: unsafe control characters in DAEMON_DIR: {daemon_dir!r}")
+escaped_dir = saxutils.escape(daemon_dir)
 content = Path(tpl_path).read_text(encoding="utf-8")
-Path(out_path).write_text(content.replace("__DAEMON_DIR__", daemon_dir), encoding="utf-8")
+Path(out_path).write_text(content.replace("__DAEMON_DIR__", escaped_dir), encoding="utf-8")
 PY
   chmod 644 "${TMP_PLIST}"
   mv -f "${TMP_PLIST}" "${PLIST_DST}"
@@ -98,7 +102,7 @@ else
 import sys
 from pathlib import Path
 tpl_path, out_path, daemon_dir = sys.argv[1:4]
-if any(ch in daemon_dir for ch in ("\n", "\r", '"', "\\")):
+if any(ord(ch) < 32 or ord(ch) == 127 or ch in ('"', "\\", "%", "$") for ch in daemon_dir):
     raise SystemExit(f"Error: unsafe characters in DAEMON_DIR: {daemon_dir!r}")
 content = Path(tpl_path).read_text(encoding="utf-8")
 Path(out_path).write_text(content.replace("__DAEMON_DIR__", daemon_dir), encoding="utf-8")

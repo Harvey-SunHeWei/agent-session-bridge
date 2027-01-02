@@ -49,10 +49,10 @@ _OVERBROAD_ROOTS = frozenset(
     {"/", "/tmp", "/private/tmp", "/var", "/etc", "/home", "/Users", "/root", "/usr", "/opt"}
 )
 
-_FILE_URI_RE = re.compile(r"file://([^\s)\]>\"']{1,512})", re.IGNORECASE)
+_FILE_URI_RE = re.compile(r"file://([^\s)\]>\"'`]{1,512})", re.IGNORECASE)
 _MD_LINK_RE = re.compile(r"!?\[[^\]]{0,256}\]\(([^)\s]{1,512})\)")
 _ABS_MEDIA_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_])((?:/|~/)[A-Za-z0-9._/\-+@%~]{3,512}\.(?:png|jpe?g|webp|mp4|webm|mov))\b",
+    r"(?<![A-Za-z0-9_/:])((?:/|~/)[A-Za-z0-9._/\-+@%~]{3,512}\.(?:png|jpe?g|webp|mp4|webm|mov))\b",
     re.IGNORECASE,
 )
 
@@ -242,6 +242,28 @@ def resolve_safe_media_path(raw_ref: str, allowed_roots: list[Path]) -> Path | N
     return resolved
 
 
+def _has_media_extension(raw_ref: str) -> bool:
+    """Fast pre-filter checking URL-unquoted suffix (stripping ?query/#fragment) against ALL_MEDIA_EXTS."""
+    cleaned = raw_ref.strip().strip("\"'`<>").rstrip(".,;:!?")
+    if cleaned.lower().startswith("file://"):
+        try:
+            parsed = urllib.parse.urlparse(cleaned)
+            cleaned = urllib.parse.unquote(parsed.path)
+        except ValueError:
+            return False
+    else:
+        for sep in ("#", "?"):
+            idx = cleaned.find(sep)
+            if idx != -1:
+                cleaned = cleaned[:idx]
+        if "%" in cleaned:
+            cleaned = urllib.parse.unquote(cleaned)
+    dot = cleaned.rfind(".")
+    if dot == -1:
+        return False
+    return cleaned[dot:].lower() in ALL_MEDIA_EXTS
+
+
 def extract_candidate_media_refs(content_md: str) -> list[str]:
     """Extract unique candidate local image/video path references in order of appearance."""
     if not content_md:
@@ -252,10 +274,13 @@ def extract_candidate_media_refs(content_md: str) -> list[str]:
     def _add(val: str) -> None:
         if len(found) >= MAX_CANDIDATES_PER_MESSAGE:
             return
-        tok = val.strip().rstrip(".,;:!?")
-        if not tok or tok in seen:
+        tok = val.strip().strip("\"'`<>").rstrip(".,;:!?")
+        if not tok or not _has_media_extension(tok):
             return
-        seen.add(tok)
+        norm_key = tok[7:] if tok.lower().startswith("file://") else tok
+        if norm_key in seen:
+            return
+        seen.add(norm_key)
         found.append(tok)
 
     for m in _FILE_URI_RE.finditer(content_md):
@@ -525,10 +550,11 @@ def _probe_video_duration_sec(
     demuxer: str,
     pass_fds: tuple[int, ...] = (),
     timeout_sec: float = 4.0,
-) -> float | None:
+) -> tuple[float | None, bool]:
+    """Return `(duration_sec, timed_out)` via ffprobe."""
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
-        return None
+        return None, False
     try:
         res = subprocess.run(
             [
@@ -555,15 +581,17 @@ def _probe_video_duration_sec(
             check=False,
         )
         if res.returncode != 0 or not res.stdout:
-            return None
+            return None, False
         parsed = json.loads(res.stdout)
         raw_dur = (parsed.get("format") or {}).get("duration")
         dur = float(raw_dur)
         if dur > 0 and dur < 86400:
-            return dur
+            return dur, False
+    except subprocess.TimeoutExpired:
+        return None, True
     except Exception:
-        return None
-    return None
+        return None, False
+    return None, False
 
 
 def _extract_video_keyframes_from_fd(
@@ -571,23 +599,27 @@ def _extract_video_keyframes_from_fd(
     resolved: Path,
     max_frames: int = MAX_VIDEO_FRAMES,
     deadline: float | None = None,
-) -> list[dict[str, Any]]:
-    """Extract up to 4 evenly spaced JPEG keyframes from a magic-verified, fd-pinned video."""
+) -> tuple[list[dict[str, Any]], bool]:
+    """Extract up to 4 evenly spaced JPEG keyframes from a magic-verified, fd-pinned video.
+
+    Returns `(frames, cacheable)`. Transient timeouts or deadline cutoffs return `cacheable=False`
+    so callers never poison `_media_cache` with empty or partial frames.
+    """
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
-        return []
+        return [], False
 
     try:
         os.lseek(fd, 0, os.SEEK_SET)
         header = os.read(fd, 32)
         os.lseek(fd, 0, os.SEEK_SET)
     except OSError:
-        return []
+        return [], False
 
     demuxer = _sniff_video_demuxer(header, resolved.suffix.lower())
     if not demuxer:
         logger.warning("Rejected non-video or spoofed container header for %s", resolved.name)
-        return []
+        return [], True
 
     use_proc_fd = os.path.exists(f"/proc/self/fd/{fd}")
     input_spec = f"file:/proc/self/fd/{fd}" if use_proc_fd else f"file:{resolved}"
@@ -595,9 +627,9 @@ def _extract_video_keyframes_from_fd(
 
     now = time.monotonic()
     if deadline is not None and now >= deadline:
-        return []
+        return [], False
     probe_timeout = min(4.0, max(0.5, deadline - now)) if deadline is not None else 4.0
-    duration = _probe_video_duration_sec(
+    duration, probe_timed_out = _probe_video_duration_sec(
         input_spec, demuxer, pass_fds=pass_fds, timeout_sec=probe_timeout
     )
     if duration and duration >= 1.0:
@@ -608,11 +640,13 @@ def _extract_video_keyframes_from_fd(
 
     frames: list[dict[str, Any]] = []
     seen_ts: set[float] = set()
+    cacheable = not probe_timed_out
     for ts in timestamps:
         if ts in seen_ts:
             continue
         seen_ts.add(ts)
         if deadline is not None and time.monotonic() >= deadline:
+            cacheable = False
             break
 
         frame_bytes: bytes | None = None
@@ -620,6 +654,7 @@ def _extract_video_keyframes_from_fd(
         for width_cap, qval in ((MAX_VIDEO_FRAME_WIDTH, "6"), (640, "10")):
             rem = (deadline - time.monotonic()) if deadline is not None else 5.0
             if rem <= 0.3:
+                cacheable = False
                 fatal_error = True
                 break
             try:
@@ -659,10 +694,12 @@ def _extract_video_keyframes_from_fd(
                     check=False,
                 )
             except subprocess.TimeoutExpired:
+                cacheable = False
                 fatal_error = True
                 break
             except Exception as exc:
                 logger.debug("ffmpeg keyframe failed for %s@%s: %s", resolved.name, ts, exc)
+                cacheable = False
                 fatal_error = True
                 break
 
@@ -691,7 +728,7 @@ def _extract_video_keyframes_from_fd(
             )
         if fatal_error:
             break
-    return frames
+    return frames, cacheable
 
 
 def extract_video_keyframes(
@@ -704,7 +741,8 @@ def extract_video_keyframes(
     except OSError:
         return []
     try:
-        return _extract_video_keyframes_from_fd(fd, path, max_frames=max_frames)
+        frames, _ = _extract_video_keyframes_from_fd(fd, path, max_frames=max_frames)
+        return frames
     finally:
         try:
             os.close(fd)
@@ -724,16 +762,17 @@ def _get_cached_or_build_fd(
 
     ext = resolved.suffix.lower()
     built: list[dict[str, Any]] = []
+    cacheable = True
     if ext in IMAGE_EXTS:
         img_item = _compress_image_from_fd(fd, resolved.name)
         if img_item is not None:
             built.append(img_item)
     elif ext in VIDEO_EXTS:
-        built = _extract_video_keyframes_from_fd(
+        built, cacheable = _extract_video_keyframes_from_fd(
             fd, resolved, max_frames=MAX_VIDEO_FRAMES, deadline=deadline
         )
 
-    if deadline is None or time.monotonic() < deadline:
+    if cacheable and (deadline is None or time.monotonic() < deadline):
         with _cache_lock:
             _media_cache[key] = [dict(item) for item in built]
             _media_cache.move_to_end(key)
@@ -784,8 +823,12 @@ def extract_media_previews(
     deadline = time.monotonic() + max(0.5, float(budget_sec))
     out: list[dict[str, Any]] = []
     seen_realpaths: set[str] = set()
+    images_added = 0
+    videos_added = 0
     image_attempts = 0
     video_attempts = 0
+    max_image_attempts = max(max_images * 2, max_images + 2)
+    max_video_attempts = 3
     total_b64_chars = 0
 
     for ref in candidates:
@@ -803,17 +846,18 @@ def extract_media_previews(
 
             ext = resolved.suffix.lower()
             if ext in IMAGE_EXTS:
-                if image_attempts >= max_images:
+                if images_added >= max_images or image_attempts >= max_image_attempts:
                     continue
                 image_attempts += 1
             elif ext in VIDEO_EXTS:
-                if video_attempts >= 1 or max_video_frames <= 0:
+                if videos_added >= 1 or max_video_frames <= 0 or video_attempts >= max_video_attempts:
                     continue
                 video_attempts += 1
             else:
                 continue
 
             built = _get_cached_or_build_fd(fd, resolved, st, deadline=deadline)
+            added_this_ref = 0
             for item in built[: (max_video_frames if ext in VIDEO_EXTS else 1)]:
                 if len(out) >= MAX_MEDIA_ITEMS_PER_MESSAGE:
                     break
@@ -822,6 +866,12 @@ def extract_media_previews(
                     continue
                 out.append(item)
                 total_b64_chars += dlen
+                added_this_ref += 1
+            if added_this_ref > 0:
+                if ext in IMAGE_EXTS:
+                    images_added += 1
+                elif ext in VIDEO_EXTS:
+                    videos_added += 1
         finally:
             try:
                 os.close(fd)

@@ -12,7 +12,7 @@ MAX_TOOL_OUTPUT_CHARS = 800
 _HOME_STR = str(Path.home())
 
 _SENSITIVE_KEY_CORE = (
-    r"(?:SECRET|TOKEN|API_KEY|APIKEY|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_KEY|CREDENTIAL)"
+    r"(?:SECRET|TOKEN|API[-_]?KEY|PASSWORD|PASSWD|PRIVATE[-_]?KEY|ACCESS[-_]?KEY|CREDENTIAL)"
 )
 
 _REDACT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
@@ -58,7 +58,7 @@ _REDACT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # optional closing quote ensures long/truncated secrets >512 chars are never leaked)
     (
         re.compile(
-            rf'(?i)(?<![A-Za-z0-9_])(["\']?[A-Z0-9_]{{0,32}}{_SENSITIVE_KEY_CORE}[A-Z0-9_]{{0,32}}["\']?\s*[=:]\s*")'
+            rf'(?i)(?<![A-Za-z0-9_-])(["\']?[A-Z0-9_-]{{0,32}}{_SENSITIVE_KEY_CORE}[A-Z0-9_-]{{0,32}}["\']?\s*[=:]\s*")'
             r'(?:\\.|[^"\\\r\n]){4,}"?'
         ),
         r'\1[REDACTED]"',
@@ -66,7 +66,7 @@ _REDACT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # Quoted single-quote values for sensitive keys (disjoint char classes -> O(N) linear, zero ReDoS)
     (
         re.compile(
-            rf"(?i)(?<![A-Za-z0-9_])([\"']?[A-Z0-9_]{{0,32}}{_SENSITIVE_KEY_CORE}[A-Z0-9_]{{0,32}}[\"']?\s*[=:]\s*')"
+            rf"(?i)(?<![A-Za-z0-9_-])([\"']?[A-Z0-9_-]{{0,32}}{_SENSITIVE_KEY_CORE}[A-Z0-9_-]{{0,32}}[\"']?\s*[=:]\s*')"
             r"(?:\\.|[^'\\\r\n]){4,}'?"
         ),
         r"\1[REDACTED]'",
@@ -74,7 +74,7 @@ _REDACT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # Unquoted values for sensitive keys (bounded prefix + lookbehind -> O(N) linear, stops at &)
     (
         re.compile(
-            rf"(?i)(?<![A-Za-z0-9_])([\"']?[A-Z0-9_]{{0,32}}{_SENSITIVE_KEY_CORE}[A-Z0-9_]{{0,32}}[\"']?\s*[=:]\s*)"
+            rf"(?i)(?<![A-Za-z0-9_-])([\"']?[A-Z0-9_-]{{0,32}}{_SENSITIVE_KEY_CORE}[A-Z0-9_-]{{0,32}}[\"']?\s*[=:]\s*)"
             r"([^\s'\",;}{&]{6,})"
         ),
         r"\1[REDACTED]",
@@ -94,8 +94,10 @@ _REDACT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # Common cloud / VCS / AI / Feishu token prefixes (narrowed to avoid English hyphenated false positives)
     (
         re.compile(
-            r"\b(?:sk-[A-Za-z0-9_\-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
-            r"glpat-[A-Za-z0-9_\-]{16,}|hf_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_\-]{20,}|AKIA[0-9A-Z]{16}|"
+            r"\b(?:sk-[A-Za-z0-9_\-]{16,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}|"
+            r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+            r"glpat-[A-Za-z0-9_\-]{16,}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|"
+            r"pypi-[A-Za-z0-9_\-]{20,}|AIza[0-9A-Za-z_\-]{20,}|AKIA[0-9A-Z]{16}|"
             r"xox[baprs]-[A-Za-z0-9\-]{10,}|t-g[0-9A-Za-z]{16,}|u-[0-9A-Za-z]{20,})\b"
         ),
         "[REDACTED_KEY]",

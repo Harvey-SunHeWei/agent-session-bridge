@@ -13,6 +13,7 @@ from core.models import (
     sanitize_message_payload,
     sanitize_session_summary,
 )
+from core.redactor import redact_text
 from providers.base import AgentProvider
 
 logger = logging.getLogger("bridge.registry")
@@ -71,11 +72,12 @@ class ProviderRegistry:
                 out[atype] = h.to_dict()
             except Exception as exc:
                 logger.warning("Health probe failed for provider %s: %s", atype, exc)
+                clean_detail, _ = redact_text(str(exc), max_chars=120)
                 out[atype] = {
                     "agentType": atype,
                     "installed": False,
                     "ready": False,
-                    "detail": str(exc)[:120],
+                    "detail": clean_detail,
                 }
         return out
 

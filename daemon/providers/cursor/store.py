@@ -31,7 +31,6 @@ _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
     re.IGNORECASE,
 )
-_USER_QUERY_RE = re.compile(r"<user_query>\s*([\s\S]*?)\s*</user_query>")
 _SLUG_SAFE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$")
 _SLUG_NORM_RE = re.compile(r"[^A-Za-z0-9]+")
 
@@ -122,8 +121,8 @@ def _safe_join_no_symlink(root: Path, *parts: str) -> Path:
 
 @contextlib.contextmanager
 def _open_ro_regular(path: Path) -> Iterator[tuple[Any, os.stat_result]]:
-    """Safely open a regular file with O_NOFOLLOW to eliminate TOCTOU symlink races."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    """Safely open a regular file with O_NOFOLLOW | O_NONBLOCK to prevent TOCTOU and FIFO blocking."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(str(path), flags)
     try:
         st = os.fstat(fd)
@@ -364,9 +363,15 @@ def find_transcript_entry(
 
 
 def _extract_user_text(raw: str) -> str:
-    m = _USER_QUERY_RE.search(raw)
-    if m:
-        return m.group(1).strip()
+    """Linear-time extraction of <user_query>...</user_query> (ReDoS-free)."""
+    open_tok = "<user_query>"
+    close_tok = "</user_query>"
+    start = raw.find(open_tok)
+    if start != -1:
+        val_start = start + len(open_tok)
+        end = raw.find(close_tok, val_start)
+        if end != -1:
+            return raw[val_start:end].strip()
     return raw.strip()
 
 

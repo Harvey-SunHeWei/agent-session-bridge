@@ -343,7 +343,7 @@
                     },
                     "status": {
                       "type": "string",
-                      "enum": ["pending", "claimed", "running", "done", "failed"],
+                      "enum": ["pending", "claimed", "running", "done", "failed", "canceled"],
                       "description": "最新指令状态",
                       "example": "done"
                     }

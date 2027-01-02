@@ -76,7 +76,7 @@ lark-cli auth login --domain apps --domain im
 
 ## 移动端系统弹窗通知指南（`BRIDGE_NOTIFY_AS=bot` vs `user`）
 
-守护进程内置边沿触发的状态监测器，针对**在手机端主动开启了提醒开关**的会话，在以下 3 类事件发生时推送飞书 Card 2.0 通知（并附带一键直达会话按钮）：
+守护进程内置边沿触发的状态监测器，针对**在手机端主动开启了提醒开关**的会话，在以下 5 类事件发生时推送飞书 Card 2.0 通知（并附带一键直达会话按钮）：
 
 - **等待确认（橙色，立即推送）**：会话进入 `waiting` 或弹出权限/多选交互卡片；
 - **待你决策（橙色，立即推送）**：本轮回复末尾包含明确待确认/选择问题（零额外 LLM 成本启发式识别，不受 3 分钟耗时限制）；
@@ -109,6 +109,8 @@ BRIDGE_NOTIFY_USER_OPEN_ID=ou_xxx
 BRIDGE_NOTIFY_AS=bot
 BRIDGE_NOTIFY_LONG_TURN_SEC=180
 BRIDGE_NOTIFY_COOLDOWN_SEC=30
+BRIDGE_WATCHDOG_SEC=180
+BRIDGE_MEDIA_PREVIEW=true
 BRIDGE_NOTIFY_DESKTOP=true
 ```
 
